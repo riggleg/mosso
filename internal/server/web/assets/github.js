@@ -33,7 +33,7 @@ const GitHub = (() => {
   // run on GitHub, or one that failed. The detail is left out when the
   // heading already says it.
   function action(a) {
-    const out = { ok: !a.error, heading: a.text, detail: "", link: null, error: a.error || "" };
+    const out = { ok: !a.error, heading: a.text, detail: "", link: null, error: a.error || "", retry: a.retry || null };
     const pr = a.pull_request;
     if (pr) {
       out.link = { url: pr.url, text: `#${pr.number} ↗` };
@@ -104,7 +104,18 @@ const GitHub = (() => {
     };
   }
 
-  return { pullRequests, action, approval, toolName, toolSummary };
+  // retryPrompt is the message "Request again" sends Claude for a push
+  // whose approval request expired: Claude pushes again, and Mosso asks
+  // again.
+  function retryPrompt(r) {
+    return (
+      `I did not answer Mosso's approval request in time. Request it again: call github_push with branch "${r.branch}", source "${r.source || "HEAD"}"` +
+      (r.force ? " and force: true" : "") +
+      ", exactly as before and without changing the commits. I am here to approve it."
+    );
+  }
+
+  return { pullRequests, action, approval, retryPrompt, toolName, toolSummary };
 })();
 
 if (typeof module !== "undefined") module.exports = GitHub;

@@ -93,6 +93,14 @@ Claude's call waits for your answer, for up to 8 minutes.
 - **Deny**, **Stop**, terminating the workspace, or no answer in time:
   nothing is pushed. Claude is told so, and not to push the work somewhere
   else instead; its commits stay in the sandbox, and you can ask again.
+- **No answer in time** leaves a card in the chat, "The push to
+  feature/login was not approved in time", with **Request again**. It sends
+  Claude a message asking for the same `github_push` (branch, source,
+  force) without changing the commits, so the approval card comes back
+  with the branch's current state; while Claude is still working the
+  message is queued like any other. The button goes away once you send a
+  message or the branch is pushed. The chat entry's `github` has `retry`:
+  `{"branch", "source", "force"}`.
 
 Rules that hold whatever is approved:
 

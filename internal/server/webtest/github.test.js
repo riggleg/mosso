@@ -53,6 +53,7 @@ test("the agent's GitHub operations show what changed, or the error", () => {
     detail: "",
     link: { url: "https://github.com/o/r/pull/13", text: "#13 ↗" },
     error: "",
+    retry: null,
   });
   const updated = GitHub.action({ tool: "github_update_pr", text: "Updated pull request #13: title", pull_request: { number: 13, url: "u", head: "mosso/x-uat", base: "uat" } });
   assert.strictEqual(updated.detail, "mosso/x-uat → uat");
@@ -98,4 +99,15 @@ test("a push waiting for approval says what it would do", () => {
   assert.strictEqual(own.lines[0], "mosso/x is one of this workspace's own branches.");
   const created = GitHub.approval({ ...ws, approval: { id: "ap_4", branch: "feature/new", commit: "b".repeat(40), adds: 1, expires_at: expires } });
   assert.strictEqual(created.lines[1], "The branch does not exist on GitHub yet: it is created at bbbbbbbbbbbb.");
+});
+
+test("an expired approval request can be requested again", () => {
+  const retry = { branch: "feature/x", source: "rebased", force: true };
+  const expired = GitHub.action({ tool: "github_push", text: "The push to feature/x was not approved in time", error: "Nothing was pushed.", branch: "feature/x", retry });
+  assert.deepStrictEqual(expired.retry, retry);
+  assert.strictEqual(
+    GitHub.retryPrompt(retry),
+    'I did not answer Mosso\'s approval request in time. Request it again: call github_push with branch "feature/x", source "rebased" and force: true, exactly as before and without changing the commits. I am here to approve it.',
+  );
+  assert.ok(!GitHub.retryPrompt({ branch: "main", source: "HEAD" }).includes("force"));
 });

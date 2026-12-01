@@ -75,6 +75,28 @@ type githubAction struct {
 	Branch      string             `json:"branch,omitempty"`
 	Commit      string             `json:"commit,omitempty"`
 	PullRequest *pullRequestRecord `json:"pull_request,omitempty"`
+	// Retry is set on a push that failed only because the user did not
+	// answer its approval request in time: what to ask Claude to push
+	// again (the chat's "Request again").
+	Retry *pushRetry `json:"retry,omitempty"`
+}
+
+// pushRetry is the push of an approval request that expired.
+type pushRetry struct {
+	Branch string `json:"branch"`
+	Source string `json:"source"`
+	Force  bool   `json:"force,omitempty"`
+}
+
+// approvalExpired is the error of a push whose approval request the user
+// did not answer in time.
+type approvalExpired struct {
+	retry   pushRetry
+	timeout time.Duration
+}
+
+func (e *approvalExpired) Error() string {
+	return fmt.Sprintf("the user did not answer Mosso's request to approve the push to %s within %s, so nothing was pushed. Your commits are safe in the sandbox: finish your turn and say in your reply that the push waits for their approval; they can ask you to push again", e.retry.Branch, e.timeout)
 }
 
 // pushApproval is a push the agent asked for that waits for the user's
@@ -97,7 +119,7 @@ type pushApproval struct {
 // awaitApproval shows the user a push that needs their approval and waits
 // for the answer. It returns nil once they approve; otherwise an error for
 // the agent saying nothing was pushed.
-func (s *Server) awaitApproval(ctx context.Context, e toolEnv, req github.PushRequest, source string) error {
+func (s *Server) awaitApproval(ctx context.Context, e toolEnv, req github.PushRequest, source string, force bool) error {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	a := &pushApproval{
@@ -141,7 +163,7 @@ func (s *Server) awaitApproval(ctx context.Context, e toolEnv, req github.PushRe
 	case ctx.Err() != nil:
 		return fmt.Errorf("Mosso stopped before the user answered its request to approve the push to %s, so nothing was pushed", req.Branch)
 	}
-	return fmt.Errorf("the user did not answer Mosso's request to approve the push to %s within %s, so nothing was pushed. Your commits are safe in the sandbox: finish your turn and say in your reply that the push waits for their approval; they can ask you to push again", req.Branch, s.approvalTimeout)
+	return &approvalExpired{retry: pushRetry{Branch: req.Branch, Source: source, Force: force}, timeout: s.approvalTimeout}
 }
 
 // resolveApprovalLocked answers the workspace's waiting approval, if it is
@@ -408,6 +430,14 @@ func (s *Server) runTool(whole context.Context, ws *workspace, call worker.ToolC
 	if tool.Writes {
 		if err != nil {
 			action = &githubAction{Tool: call.Name, Text: toolLabel(call.Name) + " failed", Error: err.Error()}
+			var expired *approvalExpired
+			if errors.As(err, &expired) {
+				// Not a failure to explain to the user in the agent's
+				// words: they can have Claude ask again.
+				action.Text = "The push to " + expired.retry.Branch + " was not approved in time"
+				action.Error = "Nothing was pushed. Claude's commits are still in the sandbox."
+				action.Branch, action.Retry = expired.retry.Branch, &expired.retry
+			}
 		}
 		if action != nil {
 			action.Tool = call.Name
@@ -473,7 +503,7 @@ func (s *Server) toolPush(ctx context.Context, e toolEnv, a worker.PushArgs) (an
 	// own, is the user's decision: nothing was pushed yet.
 	var need *github.ErrApprovalRequired
 	if errors.As(err, &need) {
-		if err := s.awaitApproval(ctx, e, need.Request, a.Source); err != nil {
+		if err := s.awaitApproval(ctx, e, need.Request, a.Source, a.Force); err != nil {
 			return nil, nil, err
 		}
 		opts.Approved = &need.Request

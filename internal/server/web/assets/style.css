@@ -279,6 +279,7 @@ dialog ol.steps ul { margin: 4px 0 0; padding-left: 18px; }
 .approval-card { display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--warn); border-radius: 8px; padding: 10px 12px; margin: 8px 0; overflow-wrap: anywhere; }
 .approval-card.forced { border-color: var(--danger); }
 .ws-item-approval { color: var(--warn); font-weight: 600; }
+.request-again { align-self: flex-start; }
 .approval-actions { display: flex; gap: 8px; margin-top: 6px; }
 
 /* Messages queued while Claude works, at the end of the chat */

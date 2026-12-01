@@ -270,6 +270,19 @@ func TestAgentToolsStayInTheirWorkspace(t *testing.T) {
 	if api.remote[a.Branch] != testCommitSHA || api.remote["main"] != "" {
 		t.Fatalf("branches changed: %v", api.remote)
 	}
+	// The unanswered push can be requested again from the chat.
+	var retries []pushRetry
+	for _, e := range githubEntries(srv, b.Name) {
+		if e.Retry != nil {
+			retries = append(retries, *e.Retry)
+			if !strings.Contains(e.Text, "not approved in time") || e.Branch != "main" {
+				t.Errorf("expired entry: %+v", e)
+			}
+		}
+	}
+	if len(retries) != 1 || retries[0] != (pushRetry{Branch: "main", Source: "HEAD"}) {
+		t.Fatalf("retries: %+v", retries)
+	}
 	// B's failed writes are in B's chat; A's chat only has A's.
 	if n := len(githubEntries(srv, a.Name)); n != 2 {
 		t.Fatalf("A has %d github entries", n)

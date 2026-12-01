@@ -884,6 +884,33 @@ function renderApproval() {
   }
 }
 
+// dropRetries removes the "Request again" buttons of expired approval
+// requests that something later in the chat made stale: any message of the
+// user's, or another push to the same branch.
+function dropRetries(branch) {
+  for (const b of document.querySelectorAll("#entries .request-again")) {
+    if (!branch || b.dataset.branch === branch) b.remove();
+  }
+}
+
+// requestAgain asks Claude to make a push again whose approval request
+// expired; while Claude is working the message is queued like any other.
+async function requestAgain(button, retry) {
+  const name = state.selected;
+  if (!name || isTerminated(state.ws)) return;
+  button.disabled = true;
+  try {
+    await api("POST", wsPath(name) + "/chat", { prompt: GitHub.retryPrompt(retry) });
+    button.textContent = "Requested";
+    hideBanner();
+  } catch (e) {
+    button.disabled = false;
+    showBanner("Could not ask Claude to push again: " + e.message);
+  } finally {
+    refreshList();
+  }
+}
+
 async function answerApproval(name, id, approve) {
   state.answeringApproval = id;
   render();
@@ -1029,6 +1056,9 @@ function renderEntry(e) {
   const box = $("entries");
   switch (e.type) {
     case "user":
+      // A message after an expired approval request: the user moved on,
+      // or asked again.
+      dropRetries();
       box.appendChild(
         h(
           "div",
@@ -1080,6 +1110,7 @@ function renderEntry(e) {
     case "github": {
       // Claude had Mosso push, or open or update a pull request.
       const a = GitHub.action(e.github);
+      dropRetries(e.github.branch);
       box.appendChild(
         h(
           "div",
@@ -1087,7 +1118,17 @@ function renderEntry(e) {
           h("strong", { text: a.heading }),
           a.link ? h("a", { href: a.link.url, target: "_blank", rel: "noopener noreferrer", text: a.link.text }) : null,
           a.detail ? h("span", { class: "muted", text: a.detail }) : null,
-          a.error ? h("span", { class: "pr-error", text: a.error }) : null,
+          a.error ? h("span", { class: a.retry ? "muted" : "pr-error", text: a.error }) : null,
+          a.retry
+            ? h("button", {
+                class: "small request-again",
+                type: "button",
+                "data-branch": a.retry.branch,
+                title: "Asks Claude to push again, so Mosso asks you to approve again",
+                onclick: (ev) => requestAgain(ev.target, a.retry),
+                text: "Request again",
+              })
+            : null,
         ),
       );
       break;
