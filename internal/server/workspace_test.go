@@ -45,7 +45,9 @@ type fakeGitHubAPI struct {
 	// remote are the branches on "GitHub" besides main, by name;
 	// pushes and fetches are what the agent's tools asked for; pushErr
 	// makes pushes fail; checkRuns are every commit's check runs.
+	// rewritten are the branches a push would not fast-forward.
 	remote    map[string]string
+	rewritten map[string]bool
 	pushes    []github.PushOptions
 	fetches   [][]string
 	pushErr   error
@@ -161,8 +163,9 @@ func (f *fakeGitHubAPI) pullsAPI(w http.ResponseWriter, r *http.Request, reply f
 }
 
 // push fakes Mirror.Push: it pushes the source's commit (testCommitSHA for
-// HEAD, a commit named after a local branch otherwise) to one of the
-// workspace's own branches.
+// HEAD, a commit named after a local branch otherwise). Like it, it wants
+// the user's approval to replace a branch's history or to push to a branch
+// that is not the workspace's own.
 func (f *fakeGitHubAPI) push(m *github.Mirror, _ context.Context, tok github.Token, opts github.PushOptions) (*github.Pushed, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -172,8 +175,10 @@ func (f *fakeGitHubAPI) push(m *github.Mirror, _ context.Context, tok github.Tok
 		return nil, errors.New("push without the token")
 	case f.pushErr != nil:
 		return nil, f.pushErr
-	case !github.OwnBranch(m.Options().Branch, opts.Branch):
-		return nil, errors.New("push: Mosso only pushes this workspace's own branches")
+	}
+	own := github.OwnBranch(m.Options().Branch, opts.Branch)
+	if !own && (!github.ValidBranch(opts.Branch) || strings.HasPrefix(opts.Branch, github.BranchPrefix)) {
+		return nil, errors.New("push: not one of this workspace's own branches")
 	}
 	sha := testCommitSHA
 	if opts.Source != "" && opts.Source != "HEAD" {
@@ -183,8 +188,20 @@ func (f *fakeGitHubAPI) push(m *github.Mirror, _ context.Context, tok github.Tok
 		f.remote = map[string]string{}
 	}
 	prev := f.remote[opts.Branch]
+	req := github.PushRequest{Branch: opts.Branch, Commit: sha, Previous: prev, Own: own, Forced: prev != "" && prev != sha && f.rewritten[opts.Branch]}
+	if req.Forced {
+		req.Discards, req.Adds = 2, 2
+	}
+	switch {
+	case req.Forced && !opts.Force:
+		return nil, fmt.Errorf("push: %w", github.ErrNotFastForward)
+	case (req.Forced || !own) && prev != sha && opts.Approved == nil:
+		return nil, &github.ErrApprovalRequired{Request: req}
+	case opts.Approved != nil && *opts.Approved != req:
+		return nil, errors.New("push: changed after the user was asked")
+	}
 	f.remote[opts.Branch] = sha
-	return &github.Pushed{Branch: opts.Branch, Commit: sha, Previous: prev, Updated: prev != sha}, nil
+	return &github.Pushed{Branch: opts.Branch, Commit: sha, Previous: prev, Updated: prev != sha, Forced: req.Forced}, nil
 }
 
 // fetch fakes Mirror.Fetch over the fake's branches.

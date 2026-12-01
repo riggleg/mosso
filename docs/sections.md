@@ -114,10 +114,11 @@ repository only; see [agent-github.md](agent-github.md).
 | Commit, create and switch local branches, rebase, merge, cherry-pick | Yes, locally. |
 | See the latest base branch | Yes: before each turn Mosso fetches the workspace's **base** and **working** branches, and every branch Claude fetched or pushed, into `origin/<branch>`. |
 | See other branches (for example `uat` when the base is `master`) | Yes, with `github_fetch`; they are then kept current before each turn. |
-| Push | Yes, with `github_push`: committed work, fast-forward only, to the workspace's own branches (`mosso/<id>` and `mosso/<id>-<suffix>`). |
+| Push | Yes, with `github_push`: committed work, fast-forward, to the workspace's own branches (`mosso/<id>` and `mosso/<id>-<suffix>`). |
+| Push to another branch, or force-push | Only with your approval of each push, in the chat ([agent-github.md](agent-github.md#pushes-that-need-your-approval)). |
 | Open, read and update pull requests | Yes, any number, into any base branch of the repository, from the workspace's own branches (`github_create_pr`, `github_list_prs`, `github_get_pr`, `github_update_pr`). |
 | CI results | Yes, with `github_checks`. |
-| Force-push, delete branches, merge or close pull requests, push to other branches, other repositories, `gh` | No. |
+| Delete branches, merge or close pull requests, other repositories, `gh` | No. |
 
 So an instruction such as *"create pull requests targeting both master and
 uat"* is carried out by Claude in its turn: it pushes the working branch and

@@ -101,6 +101,9 @@ type workspace struct {
 	// Guarded by Server.mu.
 	Queue       []queuedMessage `json:"queue,omitempty"`
 	QueuePaused string          `json:"queue_paused,omitempty"`
+	// Approval is a push the agent asked for that waits for the user to
+	// approve or deny it (see awaitApproval). Guarded by Server.mu.
+	Approval *pushApproval `json:"approval,omitempty"`
 
 	creating   bool
 	connecting bool

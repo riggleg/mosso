@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/riggleg/mosso/internal/github"
 	"github.com/riggleg/mosso/internal/worker"
@@ -22,6 +24,8 @@ func toolServer(t *testing.T) (*Server, *fakeVercel, *fakeGitHubAPI, testWorkspa
 	api := &fakeGitHubAPI{remote: map[string]string{"uat": strings.Repeat("5", 40)}}
 	withGitHub(t, srv, api)
 	fake.stdoutFor = fakeRepoSandbox()
+	// Nobody answers approval requests unless a test does.
+	srv.approvalTimeout = 20 * time.Millisecond
 	return srv, fake, api, createTestWorkspace(t, srv)
 }
 
@@ -200,8 +204,9 @@ func TestAgentOpensPullRequestsIntoTwoBases(t *testing.T) {
 }
 
 // TestAgentToolsStayInTheirWorkspace: a workspace's agent cannot touch
-// another workspace's branches or pull requests, other branches, or another
-// repository; the tools have no repository argument at all.
+// another workspace's branches or pull requests, or another repository (the
+// tools have no repository argument at all), and pushes nothing to the
+// repository's other branches without the user's approval.
 func TestAgentToolsStayInTheirWorkspace(t *testing.T) {
 	srv, fake, api, a := toolServer(t)
 	b := createTestWorkspace(t, srv)
@@ -238,8 +243,8 @@ func TestAgentToolsStayInTheirWorkspace(t *testing.T) {
 		"is not one of this workspace's pull requests",
 		"is not one of this workspace's pull requests", // a fork's branch with B's name
 		"belongs to another Mosso workspace",
-		"only pushes this workspace's own branches",
-		"only pushes this workspace's own branches",
+		"not one of this workspace's own branches",
+		"did not answer Mosso's request to approve the push to main",
 		"head must be one of this workspace's branches",
 		"head must be one of this workspace's branches",
 		"base must be one of the repository's own branches",
@@ -273,6 +278,113 @@ func TestAgentToolsStayInTheirWorkspace(t *testing.T) {
 		if e.Error == "" {
 			t.Fatalf("B's entry without an error: %+v", e)
 		}
+	}
+}
+
+// answerApproval waits for the workspace's push to ask for approval, checks
+// what the user is shown, and answers it as the user would in the web UI.
+func answerApproval(t *testing.T, srv *Server, name string, approve bool, check func(pushApproval)) chan struct{} {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var view struct {
+			Status   string        `json:"status"`
+			Approval *pushApproval `json:"approval"`
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for view.Approval == nil {
+			if time.Now().After(deadline) {
+				t.Error("no push asked for approval")
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+			_ = json.Unmarshal(do(t, srv.Handler(), http.MethodGet, "/workspaces/"+name, "").Body.Bytes(), &view)
+		}
+		if view.Status != "working" {
+			t.Errorf("status while waiting = %q", view.Status)
+		}
+		check(*view.Approval)
+		path := "/workspaces/" + name + "/approvals/"
+		if rec := do(t, srv.Handler(), http.MethodPost, path+"ap_0000000000000000", `{"approve":true}`); rec.Code != http.StatusNotFound {
+			t.Errorf("another approval's ID: status = %d", rec.Code)
+		}
+		if rec := do(t, srv.Handler(), http.MethodPost, path+view.Approval.ID, `{}`); rec.Code != http.StatusBadRequest {
+			t.Errorf("no answer: status = %d", rec.Code)
+		}
+		rec := do(t, srv.Handler(), http.MethodPost, path+view.Approval.ID, fmt.Sprintf(`{"approve":%t}`, approve))
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"approval"`) {
+			t.Errorf("answer: status = %d: %s", rec.Code, rec.Body)
+		}
+		// An approval is answered once.
+		if rec := do(t, srv.Handler(), http.MethodPost, path+view.Approval.ID, `{"approve":true}`); rec.Code != http.StatusNotFound {
+			t.Errorf("second answer: status = %d", rec.Code)
+		}
+	}()
+	return done
+}
+
+// TestAgentForcePushesAnotherBranchWithApproval is "rebase this branch and
+// force-push it" for a branch that is not the workspace's own: the push
+// waits for the user, who sees what it replaces; denied, nothing changes on
+// GitHub; approved, the branch itself is replaced, not a new one.
+func TestAgentForcePushesAnotherBranchWithApproval(t *testing.T) {
+	srv, fake, api, ws := toolServer(t)
+	srv.approvalTimeout = time.Minute
+	old := strings.Repeat("6", 40)
+	rebased := fmt.Sprintf("%040x", len("rebased"))
+	api.mu.Lock()
+	api.remote["feature/x"] = old
+	api.rewritten = map[string]bool{"feature/x": true}
+	api.mu.Unlock()
+	push := args(t, map[string]any{"branch": "feature/x", "source": "rebased", "force": true})
+	shown := func(a pushApproval) {
+		if a.Branch != "feature/x" || a.Source != "rebased" || a.Commit != rebased || a.Previous != old || !a.Forced || a.Own || a.Base || a.Discards != 2 || a.ExpiresAt.IsZero() {
+			t.Errorf("approval shown: %+v", a)
+		}
+	}
+
+	// Without force, it is refused before anyone is asked.
+	answers := runTurn(t, srv, fake, ws.Name, call(worker.ToolPush, `{"branch":"feature/x","source":"rebased"}`))
+	if got := answers[0].failure(); !strings.Contains(got, "not a fast-forward") {
+		t.Fatalf("without force: %q", got)
+	}
+
+	// Denied.
+	done := answerApproval(t, srv, ws.Name, false, shown)
+	answers = runTurn(t, srv, fake, ws.Name, call(worker.ToolPush, push))
+	<-done
+	if got := answers[0].failure(); !strings.Contains(got, "did not approve the push to feature/x") || !strings.Contains(got, "nothing was pushed") {
+		t.Fatalf("denied: %q", got)
+	}
+	api.mu.Lock()
+	if api.remote["feature/x"] != old {
+		t.Fatal("a denied push reached GitHub")
+	}
+	api.mu.Unlock()
+
+	// Approved.
+	done = answerApproval(t, srv, ws.Name, true, shown)
+	answers = runTurn(t, srv, fake, ws.Name, call(worker.ToolPush, push))
+	<-done
+	r := answers[0].result(t)
+	if r["branch"] != "feature/x" || r["commit"] != rebased || r["previous"] != old || r["forced"] != true || r["approved_by_user"] != true {
+		t.Fatalf("approved: %v", r)
+	}
+	api.mu.Lock()
+	last := api.pushes[len(api.pushes)-1]
+	if api.remote["feature/x"] != rebased || !last.Force || last.Approved == nil || last.Approved.Commit != rebased || len(api.remote) != 2 {
+		t.Fatalf("after approval: remote %v, last push %+v", api.remote, last)
+	}
+	api.mu.Unlock()
+	entries := githubEntries(srv, ws.Name)
+	if len(entries) != 3 || entries[1].Error == "" || entries[2].Error != "" || !strings.HasPrefix(entries[2].Text, "Force-pushed") || entries[2].Branch != "feature/x" {
+		t.Fatalf("entries: %+v", entries)
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if w := srv.workspaces[ws.Name]; w.Approval != nil || !slices.Contains(w.branches, "feature/x") {
+		t.Fatalf("after the push: approval %+v, branches %v", w.Approval, w.branches)
 	}
 }
 

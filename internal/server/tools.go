@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,7 +38,18 @@ const (
 	// maxAnswerBytes keeps an answer within what one command environment
 	// variable carries to the worker.
 	maxAnswerBytes = 100 << 10
+	// approvalTimeout is how long a push waits for the user to approve it
+	// (see awaitApproval). With a push before and after, it stays within
+	// the 20 minutes the worker holds a claimed call (callBudget).
+	approvalTimeout = 8 * time.Minute
+	callBudget      = 2*toolTimeout + approvalTimeout + time.Minute
 )
+
+func init() {
+	if callBudget >= worker.DefaultCallTimeout {
+		panic("server: a tool call may outlast the worker's call timeout")
+	}
+}
 
 var callIDPattern = regexp.MustCompile(`^call_[0-9a-f]{16}$`)
 
@@ -62,6 +75,117 @@ type githubAction struct {
 	Branch      string             `json:"branch,omitempty"`
 	Commit      string             `json:"commit,omitempty"`
 	PullRequest *pullRequestRecord `json:"pull_request,omitempty"`
+}
+
+// pushApproval is a push the agent asked for that waits for the user's
+// decision: it replaces a branch's history, or updates a branch that is not
+// the workspace's own. It is part of the workspace's snapshot while it
+// waits, so the chat shows it with Approve and Deny, and is not saved: a
+// Mosso that restarts has dropped the call it belonged to.
+type pushApproval struct {
+	ID string `json:"id"`
+	github.PushRequest
+	// Source is what the agent pushes from: HEAD or a local branch.
+	Source string `json:"source"`
+	// Base says the branch is the workspace's base branch.
+	Base      bool      `json:"base,omitempty"`
+	ExpiresAt time.Time `json:"expires_at"`
+	// decide receives the user's answer, once.
+	decide chan bool
+}
+
+// awaitApproval shows the user a push that needs their approval and waits
+// for the answer. It returns nil once they approve; otherwise an error for
+// the agent saying nothing was pushed.
+func (s *Server) awaitApproval(ctx context.Context, e toolEnv, req github.PushRequest, source string) error {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	a := &pushApproval{
+		ID: "ap_" + hex.EncodeToString(b[:]), PushRequest: req, Source: source, Base: req.Branch == e.base,
+		ExpiresAt: time.Now().Add(s.approvalTimeout).UTC(), decide: make(chan bool, 1),
+	}
+	s.mu.Lock()
+	e.ws.Approval = a
+	e.ws.chat.notify()
+	s.mu.Unlock()
+	log.Printf("workspace %s: waiting for the user to approve a push to %s", e.ws.Name, req.Branch)
+
+	timer := time.NewTimer(s.approvalTimeout)
+	defer timer.Stop()
+	approved, answered := false, false
+	select {
+	case approved = <-a.decide:
+		answered = true
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	if !answered {
+		// An answer that arrived just as the wait ended still counts.
+		select {
+		case approved = <-a.decide:
+			answered = true
+		default:
+		}
+	}
+	if e.ws.Approval == a {
+		e.ws.Approval = nil
+		e.ws.chat.notify()
+	}
+	s.mu.Unlock()
+	switch {
+	case approved:
+		return nil
+	case answered:
+		return fmt.Errorf("the user did not approve the push to %s in Mosso, so nothing was pushed. Do not push it again or another way (to another branch, say) unless the user asks; say in your reply that the push was not approved", req.Branch)
+	case ctx.Err() != nil:
+		return fmt.Errorf("Mosso stopped before the user answered its request to approve the push to %s, so nothing was pushed", req.Branch)
+	}
+	return fmt.Errorf("the user did not answer Mosso's request to approve the push to %s within %s, so nothing was pushed. Your commits are safe in the sandbox: finish your turn and say in your reply that the push waits for their approval; they can ask you to push again", req.Branch, s.approvalTimeout)
+}
+
+// resolveApprovalLocked answers the workspace's waiting approval, if it is
+// the one called id ("" for whichever waits), and reports whether it did.
+// Call with s.mu held.
+func (s *Server) resolveApprovalLocked(ws *workspace, id string, approve bool) bool {
+	a := ws.Approval
+	if a == nil || (id != "" && a.ID != id) {
+		return false
+	}
+	ws.Approval = nil
+	a.decide <- approve // buffered, and sent once: the approval is gone now
+	ws.chat.notify()
+	return true
+}
+
+// decideApproval is the user's answer to a push waiting for approval
+// (POST /workspaces/{name}/approvals/{id} with {"approve": true|false}).
+func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Approve *bool `json:"approve"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.Approve == nil {
+		writeError(w, http.StatusBadRequest, `the body must be {"approve": true} or {"approve": false}`)
+		return
+	}
+	s.mu.Lock()
+	ws, ok := s.workspaces[r.PathValue("name")]
+	if !ok {
+		s.mu.Unlock()
+		writeError(w, http.StatusNotFound, "unknown workspace")
+		return
+	}
+	if !s.resolveApprovalLocked(ws, r.PathValue("id"), *req.Approve) {
+		s.mu.Unlock()
+		writeError(w, http.StatusNotFound, "no such push is waiting for approval: it was answered already, or Claude stopped waiting")
+		return
+	}
+	log.Printf("workspace %s: the user answered a push approval: approve=%t", ws.Name, *req.Approve)
+	snapshot := s.snapshotLocked(ws)
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, snapshot)
 }
 
 // recordPullRequestLocked adds or updates one of the workspace's pull
@@ -122,7 +246,7 @@ func (s *Server) handleToolCall(ws *workspace, id string) {
 		s.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(s.ctx, toolTimeout+time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, callBudget)
 	defer cancel()
 	// The answer goes back even while Mosso shuts down, so Claude is not
 	// left waiting.
@@ -170,9 +294,7 @@ func (s *Server) handleToolCall(ws *workspace, id string) {
 		answer(worker.CallAnswer{Error: "Mosso stopped before running this call, so nothing was done"})
 		return
 	}
-	runCtx, cancelRun := context.WithTimeout(ctx, toolTimeout)
-	result, err := s.runTool(runCtx, ws, call)
-	cancelRun()
+	result, err := s.runTool(ctx, ws, call)
 	<-sem
 	ans := worker.CallAnswer{}
 	if err == nil {
@@ -201,9 +323,22 @@ type toolEnv struct {
 	secrets []string
 }
 
+// timedOut adds, to the error of an operation that ctx cut short, that its
+// outcome may be unknown.
+func timedOut(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil {
+		err = fmt.Errorf("%w (Mosso stopped waiting after %s; the outcome may be unknown: check with %s before trying again)", err, toolTimeout, worker.ToolListPRs)
+	}
+	return err
+}
+
 // runTool runs one tool call for the workspace and returns its result.
-// Errors are for the agent: they say what to do about them.
-func (s *Server) runTool(ctx context.Context, ws *workspace, call worker.ToolCall) (any, error) {
+// Errors are for the agent: they say what to do about them. Each operation
+// gets toolTimeout; whole is the call's whole budget, which a push that
+// waits for the user's approval needs.
+func (s *Server) runTool(whole context.Context, ws *workspace, call worker.ToolCall) (any, error) {
+	ctx, cancel := context.WithTimeout(whole, toolTimeout)
+	defer cancel()
 	tool, ok := worker.FindTool(call.Name)
 	if !ok {
 		return nil, fmt.Errorf("unknown tool %q", call.Name)
@@ -232,7 +367,8 @@ func (s *Server) runTool(ctx context.Context, ws *workspace, call worker.ToolCal
 	case worker.ToolPush:
 		var a worker.PushArgs
 		if err = decodeArgs(call, &a); err == nil {
-			result, action, err = s.toolPush(ctx, env, a)
+			// It bounds its own steps.
+			result, action, err = s.toolPush(whole, env, a)
 		}
 	case worker.ToolCreatePR:
 		var a worker.CreatePRArgs
@@ -265,8 +401,8 @@ func (s *Server) runTool(ctx context.Context, ws *workspace, call worker.ToolCal
 			result, err = s.toolFetch(ctx, env, a)
 		}
 	}
-	if ctx.Err() != nil && err != nil {
-		err = fmt.Errorf("%w (Mosso stopped waiting after %s; the outcome may be unknown: check with %s before trying again)", err, toolTimeout, worker.ToolListPRs)
+	if call.Name != worker.ToolPush {
+		err = timedOut(ctx, err)
 	}
 	// Changes to GitHub, and failures to make them, show in the chat.
 	if tool.Writes {
@@ -322,7 +458,29 @@ func (s *Server) toolPush(ctx context.Context, e toolEnv, a worker.PushArgs) (an
 	if a.Branch == "" {
 		a.Branch = e.branch
 	}
-	p, err := s.gitPush(e.git, ctx, e.gh.Token(), github.PushOptions{Branch: a.Branch, Source: a.Source, Secrets: e.secrets})
+	if a.Source == "" {
+		a.Source = "HEAD"
+	}
+	opts := github.PushOptions{Branch: a.Branch, Source: a.Source, Force: a.Force, Secrets: e.secrets}
+	push := func() (*github.Pushed, error) {
+		pctx, cancel := context.WithTimeout(ctx, toolTimeout)
+		defer cancel()
+		p, err := s.gitPush(e.git, pctx, e.gh.Token(), opts)
+		return p, timedOut(pctx, err)
+	}
+	p, err := push()
+	// Replacing history, or updating a branch that is not the workspace's
+	// own, is the user's decision: nothing was pushed yet.
+	var need *github.ErrApprovalRequired
+	if errors.As(err, &need) {
+		if err := s.awaitApproval(ctx, e, need.Request, a.Source); err != nil {
+			return nil, nil, err
+		}
+		opts.Approved = &need.Request
+		if p, err = push(); errors.As(err, &need) {
+			err = fmt.Errorf("%s or the commit to push changed after the user approved the push, so nothing was pushed: push again, and the user is asked again", a.Branch)
+		}
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -345,6 +503,12 @@ func (s *Server) toolPush(ctx context.Context, e toolEnv, a worker.PushArgs) (an
 	if p.Previous != "" {
 		out["previous"] = p.Previous
 	}
+	if p.Forced {
+		out["forced"] = true
+	}
+	if opts.Approved != nil {
+		out["approved_by_user"] = true
+	}
 	if p.Dirty {
 		out["note"] = "The sandbox has uncommitted changes; they were not pushed. Commit them and push again if they belong in this branch."
 	}
@@ -352,6 +516,12 @@ func (s *Server) toolPush(ctx context.Context, e toolEnv, a worker.PushArgs) (an
 		out["pull_requests"] = prs
 	}
 	text := fmt.Sprintf("Pushed %s to %s", short(p.Commit), p.Branch)
+	switch {
+	case p.Forced:
+		text = fmt.Sprintf("Force-pushed %s to %s, replacing %s (you approved)", short(p.Commit), p.Branch, short(p.Previous))
+	case opts.Approved != nil && p.Updated:
+		text += " (you approved)"
+	}
 	if !p.Updated {
 		text = fmt.Sprintf("%s is already at %s on GitHub; nothing to push", p.Branch, short(p.Commit))
 	}

@@ -69,7 +69,33 @@ test("Claude's calls of Mosso's tools are labelled", () => {
   assert.strictEqual(GitHub.toolName("Bash"), "Bash");
   assert.strictEqual(GitHub.toolSummary("mcp__mosso__github_create_pr", { head: "mosso/x-uat", base: "uat", title: "Fix" }), "mosso/x-uat → uat: Fix");
   assert.strictEqual(GitHub.toolSummary("mcp__mosso__github_push", {}), "HEAD → working branch");
+  assert.strictEqual(GitHub.toolSummary("mcp__mosso__github_push", { branch: "feature/x", source: "rebased", force: true }), "rebased → feature/x (force)");
   assert.strictEqual(GitHub.toolSummary("mcp__mosso__github_checks", { pr: 4 }), "#4");
   assert.strictEqual(GitHub.toolSummary("mcp__mosso__github_fetch", { branch: "uat" }), "origin/uat");
   assert.strictEqual(GitHub.toolSummary("Bash", { command: "ls" }), "");
+});
+
+test("a push waiting for approval says what it would do", () => {
+  assert.strictEqual(GitHub.approval({ ...ws }), null);
+  assert.strictEqual(GitHub.approval(null), null);
+  const expires = "2026-01-02T03:04:05Z";
+  const forced = GitHub.approval({
+    ...ws,
+    approval: { id: "ap_1", branch: "feature/x", commit: "b".repeat(40), previous: "a".repeat(40), forced: true, discards: 3, adds: 1, source: "rebased", expires_at: expires },
+  });
+  assert.strictEqual(forced.id, "ap_1");
+  assert.strictEqual(forced.forced, true);
+  assert.strictEqual(forced.title, "Claude asks to force-push to feature/x");
+  assert.strictEqual(forced.approve, "Approve force-push");
+  assert.deepStrictEqual(forced.lines, [
+    "feature/x is not one of this workspace's own branches.",
+    "Its history on GitHub is replaced: aaaaaaaaaaaa → bbbbbbbbbbbb. Removed from the branch: 3 commits now on GitHub. Added: 1 commit from the sandbox.",
+  ]);
+  const forward = GitHub.approval({ ...ws, approval: { id: "ap_2", branch: "main", base: true, commit: "b".repeat(40), previous: "a".repeat(40), adds: 2, expires_at: expires } });
+  assert.strictEqual(forward.title, "Claude asks to push to main");
+  assert.deepStrictEqual(forward.lines, ["main is this workspace's base branch.", "It moves forward from aaaaaaaaaaaa to bbbbbbbbbbbb (2 commits)."]);
+  const own = GitHub.approval({ ...ws, approval: { id: "ap_3", branch: "mosso/x", own: true, forced: true, commit: "b".repeat(40), previous: "a".repeat(40), discards: 1, expires_at: expires } });
+  assert.strictEqual(own.lines[0], "mosso/x is one of this workspace's own branches.");
+  const created = GitHub.approval({ ...ws, approval: { id: "ap_4", branch: "feature/new", commit: "b".repeat(40), adds: 1, expires_at: expires } });
+  assert.strictEqual(created.lines[1], "The branch does not exist on GitHub yet: it is created at bbbbbbbbbbbb.");
 });

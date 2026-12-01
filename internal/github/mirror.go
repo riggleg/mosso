@@ -55,11 +55,13 @@ var ErrBranchMoved = errors.New("the working branch on GitHub has commits that a
 // The Mirror keeps the sandbox's refs/remotes/origin/* current for the
 // branches it tracks: the base branch, the working branch, and the extra
 // branches added with Fetch or Push (other base branches, the agent's other
-// head branches). Mosso only ever pushes the workspace's own branches: the
-// working branch, and branches named after it (see OwnBranch). Publish may
-// replace the working branch with --force-with-lease after a rebase; Push,
-// which the agent asks for, only ever fast-forwards. Methods are safe for
-// concurrent use and run one at a time.
+// head branches, other branches the user let it update). By itself Mosso
+// only pushes the workspace's own branches: the working branch, and
+// branches named after it (see OwnBranch). Publish may replace the working
+// branch with --force-with-lease after a rebase; Push, which the agent asks
+// for, fast-forwards those branches, and does anything else (replacing
+// history, another branch) only with the user's approval. Methods are safe
+// for concurrent use and run one at a time.
 type Mirror struct {
 	vc   *vercel.Client
 	opts MirrorOptions
@@ -113,8 +115,8 @@ var ownSuffix = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,49}$`)
 // branch is working: it is the working branch itself, or the working branch
 // followed by "-" and a short suffix (letters, digits, ".", "_", "-"), such
 // as "mosso/0a1b2c3d4e5f-uat". These are the only branches Mosso pushes for
-// the workspace. Working branches are random, so one workspace's branches
-// never match another's.
+// the workspace without asking the user. Working branches are random, so
+// one workspace's branches never match another's.
 func OwnBranch(working, branch string) bool {
 	if branch == working {
 		return ValidBranch(branch)
@@ -419,15 +421,51 @@ func haveCommits(heads map[string]string) []string {
 
 // PushOptions describes a push the agent asked for.
 type PushOptions struct {
-	// Branch is the branch on GitHub to push to: the working branch, or
-	// another of the workspace's own branches (see OwnBranch).
+	// Branch is the branch on GitHub to push to. A fast-forward of the
+	// working branch or another of the workspace's own branches (see
+	// OwnBranch) is pushed as is; a push to any other branch of the
+	// repository needs Approved.
 	Branch string
 	// Source is what to push from the sandbox: "HEAD" (the default) or
 	// a local branch name. Uncommitted changes are not pushed.
 	Source string
+	// Force lets the push replace the branch's history on GitHub (after a
+	// rebase, say). It needs Approved too.
+	Force bool
+	// Approved is the push the user approved, as an earlier call
+	// described it in ErrApprovalRequired. The push only happens if it is
+	// still exactly that one.
+	Approved *PushRequest
 	// Secrets must not appear in any pushed commit. The token is always
 	// checked.
 	Secrets []string
+}
+
+// PushRequest describes a push that needs the user's approval: one that
+// replaces a branch's history, or updates a branch that is not the
+// workspace's own.
+type PushRequest struct {
+	Branch string `json:"branch"`
+	// Commit is what the branch would become; Previous is its head on
+	// GitHub now, "" if the push would create it.
+	Commit   string `json:"commit"`
+	Previous string `json:"previous,omitempty"`
+	// Forced says the push replaces history: Discards commits on GitHub
+	// are not in Commit. Adds is how many commits the push brings.
+	Forced   bool `json:"forced,omitempty"`
+	Discards int  `json:"discards,omitempty"`
+	Adds     int  `json:"adds,omitempty"`
+	// Own says the branch is one of the workspace's own.
+	Own bool `json:"own,omitempty"`
+}
+
+// ErrApprovalRequired is returned by Push, with nothing pushed, for a push
+// only the user can allow. Push again with PushOptions.Approved set to
+// Request once they have.
+type ErrApprovalRequired struct{ Request PushRequest }
+
+func (e *ErrApprovalRequired) Error() string {
+	return "push: the user has to approve this push to " + e.Request.Branch
 }
 
 // Pushed is the outcome of a Push.
@@ -439,21 +477,38 @@ type Pushed struct {
 	Previous string `json:"previous,omitempty"`
 	// Updated is false when GitHub already had exactly this commit.
 	Updated bool `json:"updated"`
+	// Forced is true when the push replaced the branch's history.
+	Forced bool `json:"forced,omitempty"`
 	// Dirty reports uncommitted changes in the sandbox's checkout, which
 	// were not pushed.
 	Dirty bool `json:"dirty,omitempty"`
 }
 
-// ErrNotFastForward means a push would replace commits on GitHub: Push
-// never force-pushes.
+// ErrNotFastForward means a push would replace commits on GitHub, and was
+// not asked to (PushOptions.Force).
 var ErrNotFastForward = errors.New("the push is not a fast-forward")
 
-// Push pushes a commit from the sandbox (HEAD or a local branch) to one of
-// the workspace's own branches on GitHub, creating it if needed, and tracks
-// that branch from then on. It never commits for the agent, never pushes
-// to any other branch, and never rewrites history: if the branch on GitHub
-// has commits the pushed one does not contain, it fails with
-// ErrNotFastForward and leaves everything as it was. The same checks as
+// ErrUnseenCommits refuses a forced push: the branch on GitHub is not the
+// commit the sandbox was last shown, so replacing it could discard work the
+// agent never saw.
+var ErrUnseenCommits = errors.New("the branch on GitHub changed since the sandbox last saw it")
+
+// Push pushes a commit from the sandbox (HEAD or a local branch) to a
+// branch on GitHub, creating it if needed, and tracks that branch from then
+// on. It never commits for the agent.
+//
+// A fast-forward of one of the workspace's own branches is pushed as is.
+// Anything else needs the user's approval: replacing a branch's history
+// (only with Force; without it the push fails with ErrNotFastForward), and
+// any push to a branch that is not the workspace's own. Push then returns
+// *ErrApprovalRequired describing the push, having pushed nothing; called
+// again with that request as Approved it pushes, provided the commit and
+// the branch on GitHub are still the ones approved. Other workspaces'
+// branches are always refused.
+//
+// A forced push also requires that the branch on GitHub is still the commit
+// the sandbox was last shown as origin/<branch>, so the agent replaces only
+// history it has seen (ErrUnseenCommits otherwise). The same checks as
 // Publish apply: the commits are fsck'd, refused if they contain a
 // credential, and pushed with a lease.
 func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed, error) {
@@ -461,9 +516,12 @@ func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed
 	if source == "" {
 		source = "HEAD"
 	}
+	own := OwnBranch(m.opts.Branch, opts.Branch)
 	switch {
-	case !OwnBranch(m.opts.Branch, opts.Branch):
-		return nil, fmt.Errorf("push: Mosso only pushes this workspace's own branches: %s, or %s-<suffix> (suffix: letters, digits, '.', '_' or '-'), not %q", m.opts.Branch, m.opts.Branch, opts.Branch)
+	case !ValidBranch(opts.Branch):
+		return nil, fmt.Errorf("push: %q is not a branch name Mosso accepts", opts.Branch)
+	case !own && strings.HasPrefix(opts.Branch, BranchPrefix):
+		return nil, fmt.Errorf("push: %s is not one of this workspace's own branches (%s, or %s-<suffix> with a suffix of letters, digits, '.', '_' or '-'): other %s* branches belong to other Mosso workspaces", opts.Branch, m.opts.Branch, m.opts.Branch, BranchPrefix)
 	case source != "HEAD" && !ValidBranch(source):
 		return nil, fmt.Errorf("push: source must be HEAD or a local branch name, not %q", source)
 	}
@@ -476,6 +534,7 @@ func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed
 		}
 		names = append(names, opts.Branch)
 	}
+	shown := m.seen[opts.Branch]
 	heads, err := m.fetch(ctx, tok, names)
 	if err != nil {
 		return nil, err
@@ -494,17 +553,40 @@ func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed
 		_ = m.track(opts.Branch)
 		return out, nil
 	}
-	if remote != "" && !m.isAncestor(ctx, remote, head) {
+	req := PushRequest{Branch: opts.Branch, Commit: head, Previous: remote, Own: own}
+	req.Forced = remote != "" && !m.isAncestor(ctx, remote, head)
+	switch {
+	case req.Forced && !opts.Force:
 		hint := ""
 		if opts.Branch == m.opts.Branch {
 			hint = ", or ask the user to click Update PR in Mosso, which may replace a branch Mosso itself pushed"
 		}
-		return nil, fmt.Errorf("push: %w: %s on GitHub (%s) has commits that %s (%s) does not contain, and Mosso does not force-push for agents. Mosso has fetched it as origin/%s in the sandbox: rebase onto or merge it, then push again; or push to a new branch (%s-<suffix>)%s",
+		return nil, fmt.Errorf("push: %w: %s on GitHub (%s) has commits that %s (%s) does not contain. Mosso has fetched it as origin/%s in the sandbox: rebase onto or merge it, then push again; or push to a new branch (%s-<suffix>)%s. Only if the user asked to replace the branch's history (a rebase or an amend they asked to force-push), push again with force: true; the user then approves it in Mosso",
 			ErrNotFastForward, opts.Branch, short(remote), source, short(head), opts.Branch, m.opts.Branch, hint)
+	case req.Forced && shown != remote:
+		was := "had not seen it"
+		if shown != "" {
+			was = "last saw it at " + short(shown)
+		}
+		return nil, fmt.Errorf("push: %w: %s is at %s, and this sandbox %s, so a forced push could discard commits you have not looked at. Nothing was pushed. Mosso has now fetched it as origin/%s: look at what changed, redo your work on top of it (rebase again if that is the task), then push again",
+			ErrUnseenCommits, opts.Branch, short(remote), was, opts.Branch)
+	}
+	if remote != "" {
+		req.Adds, req.Discards = m.count(ctx, head, remote), m.count(ctx, remote, head)
+	} else {
+		req.Adds = m.count(ctx, head, have...)
 	}
 	secrets := append([]string{tok.Reveal()}, opts.Secrets...)
 	if err := m.checkSecrets(ctx, head, have, secrets); err != nil {
 		return nil, err
+	}
+	if req.Forced || !own {
+		switch {
+		case opts.Approved == nil:
+			return nil, &ErrApprovalRequired{Request: req}
+		case *opts.Approved != req:
+			return nil, fmt.Errorf("push: %s or the commit to push changed after the user was asked to approve the push, so nothing was pushed: push again, and the user is asked again", opts.Branch)
+		}
 	}
 	if err := m.push(ctx, tok, opts.Branch, head, remote); err != nil {
 		return nil, err
@@ -512,13 +594,28 @@ func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed
 	if opts.Branch == m.opts.Branch {
 		m.pushed = head
 	}
-	out.Updated = true
+	out.Updated, out.Forced = true, req.Forced
 	_ = m.track(opts.Branch)
 	heads[opts.Branch] = head
 	_, _ = m.git(ctx, nil, "", "update-ref", "refs/remotes/origin/"+opts.Branch, head)
 	// Show the sandbox the pushed branch; it already has the commit.
 	_ = m.send(ctx, heads)
 	return out, nil
+}
+
+// count returns how many commits are reachable from commit and from none of
+// not, or 0 if that cannot be told.
+func (m *Mirror) count(ctx context.Context, commit string, not ...string) int {
+	args := []string{"rev-list", "--count", commit}
+	for _, n := range not {
+		args = append(args, "^"+n)
+	}
+	out, err := m.git(ctx, nil, "", args...)
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(out)
+	return n
 }
 
 func short(sha string) string {
