@@ -153,7 +153,8 @@ repository you can. Avoid it.
    run on the Mosso server ([agent-github.md](agent-github.md)). Claude can
    edit, commit, create and switch branches, and rebase onto or merge
    `origin/<base>` locally; the tools fetch other branches, push the
-   workspace's own branches (fast-forward only) and open, read and update
+   workspace's own branches (other branches, and pushes that replace
+   history, only with your approval in the chat) and open, read and update
    their pull requests, into any base branch.
 3. **Publish** (`POST /workspaces/{name}/pull-request`):
    1. Mosso fetches from GitHub again and updates the sandbox's `origin/*`.
@@ -191,10 +192,12 @@ has conflicts):
 Safety rules for pushes:
 
 - Publishing only ever pushes `HEAD` to the workspace's own `mosso/*`
-  branch. Claude's `github_push` only pushes to the workspace's own
-  branches (`mosso/<id>` and `mosso/<id>-<suffix>`), and never force-pushes.
-  Mosso never pushes to, force-pushes, or merges into the base branch or any
-  other branch.
+  branch. Claude's `github_push` fast-forwards the workspace's own
+  branches (`mosso/<id>` and `mosso/<id>-<suffix>`). It pushes to any other
+  branch, or replaces a branch's history, only after you approve that exact
+  push in the chat
+  ([agent-github.md](agent-github.md#pushes-that-need-your-approval)).
+  Mosso never merges into any branch.
 - A fast-forward is a normal push.
 - A rewritten branch (rebase, amend, reset) is pushed only if the branch on
   GitHub is still exactly the commit Mosso last pushed from this workspace.
@@ -307,7 +310,8 @@ of uncompressed new content checked for credentials, and 64 MiB per sync.
 | *GitHub refused the push because it changes files in .github/workflows* | Expected without the Workflows permission. Ask Claude to drop those changes, or push them yourself. |
 | *the working branch on GitHub has commits that are not in the workspace* | Someone pushed to the `mosso/*` branch. Mosso fetched it as `origin/<branch>`; ask Claude to rebase onto or merge it, then publish again. |
 | *the branch changed on GitHub while Mosso was pushing; try again* | Another push won the race; publish (or push) again. |
-| *the push is not a fast-forward … Mosso does not force-push for agents* | Claude's push would replace commits on GitHub. Claude should rebase onto or merge `origin/<branch>`; for the working branch you can also click **Update PR**, which may replace a branch Mosso pushed. |
+| *the push is not a fast-forward …* | Claude's push would replace commits on GitHub. Claude should rebase onto or merge `origin/<branch>`; if replacing them is what you want, ask Claude to force-push the branch and approve the push in the chat. For the working branch you can also click **Update PR**, which may replace a branch Mosso pushed. |
+| *the branch on GitHub changed since the sandbox last saw it* | Someone pushed to the branch after Claude fetched it, so a forced push would discard their commits. Mosso fetched them; Claude should redo its work on top and push again. |
 | *a rebase, merge, cherry-pick or revert is in progress* / *unresolved merge conflicts* | Ask Claude to finish (or abort) it, then publish. |
 | *a branch protection rule or ruleset rejected the push* | A ruleset covers `mosso/*` branches; adjust it or exempt them. |
 | *refusing to push …: it contains one of Mosso's credentials* | A token is in a file or commit message, possibly in an earlier commit. Ask Claude to remove it from history (for example by rebasing), and revoke and rotate the credential if it may have left the sandbox. |

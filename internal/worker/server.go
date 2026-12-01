@@ -20,9 +20,10 @@ import (
 )
 
 // Version identifies the worker protocol. 2 added Mosso's tools (calls.go,
-// mcp.go), 3 the image store (images.go), 4 message keys (Message.Key);
-// the server replaces an idle worker of another version.
-const Version = "4"
+// mcp.go), 3 the image store (images.go), 4 message keys (Message.Key), 5
+// github_push's force argument (tools.go); the server replaces an idle
+// worker of another version.
+const Version = "5"
 
 // followPing is how often a followed event stream sends a heartbeat.
 const followPing = 15 * time.Second

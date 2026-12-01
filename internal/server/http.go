@@ -54,6 +54,9 @@ type Server struct {
 	// tools.go); replaced in tests.
 	gitPush  func(*github.Mirror, context.Context, github.Token, github.PushOptions) (*github.Pushed, error)
 	gitFetch func(*github.Mirror, context.Context, github.Token, ...string) (map[string]string, error)
+	// approvalTimeout is how long a push waits for the user's approval;
+	// shortened in tests.
+	approvalTimeout time.Duration
 	// workerBinary returns the mosso-worker binary to upload into a
 	// sandbox; replaced in tests.
 	workerBinary func(context.Context) ([]byte, error)
@@ -124,6 +127,7 @@ func New(client *vercel.Client) *Server {
 		gitPublish:      (*github.Mirror).Publish,
 		gitPush:         (*github.Mirror).Push,
 		gitFetch:        (*github.Mirror).Fetch,
+		approvalTimeout: approvalTimeout,
 		workerBinary:    worker.Binary,
 		sandboxes:       map[string]vercel.Sandbox{},
 		claudeInstalled: map[string]bool{},
@@ -183,6 +187,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /workspaces/{name}/images/{id}", s.serveImage)
 	mux.HandleFunc("POST /workspaces/{name}/chat/stop", s.requireVercel(s.workspaceStop))
 	mux.HandleFunc("DELETE /workspaces/{name}/queue/{id}", s.cancelQueued)
+	mux.HandleFunc("POST /workspaces/{name}/approvals/{id}", s.decideApproval)
 	mux.HandleFunc("POST /workspaces/{name}/queue/resume", s.requireVercel(s.resumeQueue))
 	mux.HandleFunc("POST /workspaces/{name}/connect", s.requireVercel(s.workspaceConnect))
 	mux.HandleFunc("GET /github/repos", s.githubRepos)
@@ -476,6 +481,7 @@ func (s *Server) terminateLocked(ws *workspace) error {
 		ws.follower = nil
 	}
 	ws.sandboxState = sandboxTerminated
+	s.resolveApprovalLocked(ws, "", false)
 	ws.Sandbox.Status = "stopped"
 	ws.ExpiresAt = time.Time{}
 	if ws.taskRunning {

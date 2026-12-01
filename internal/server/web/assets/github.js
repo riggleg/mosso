@@ -33,7 +33,7 @@ const GitHub = (() => {
   // run on GitHub, or one that failed. The detail is left out when the
   // heading already says it.
   function action(a) {
-    const out = { ok: !a.error, heading: a.text, detail: "", link: null, error: a.error || "" };
+    const out = { ok: !a.error, heading: a.text, detail: "", link: null, error: a.error || "", retry: a.retry || null };
     const pr = a.pull_request;
     if (pr) {
       out.link = { url: pr.url, text: `#${pr.number} ↗` };
@@ -57,7 +57,7 @@ const GitHub = (() => {
     input = input || {};
     switch (name.slice(MCP_PREFIX.length)) {
       case "github_push":
-        return `${input.source || "HEAD"} → ${input.branch || "working branch"}`;
+        return `${input.source || "HEAD"} → ${input.branch || "working branch"}` + (input.force ? " (force)" : "");
       case "github_create_pr":
         return `${input.head || "working branch"} → ${input.base || "base"}: ${input.title || ""}`;
       case "github_get_pr":
@@ -73,7 +73,49 @@ const GitHub = (() => {
     return "";
   }
 
-  return { pullRequests, action, toolName, toolSummary };
+  // approval describes a push that waits for the user's decision (the
+  // workspace's "approval"), or returns null: what Claude wants to push
+  // where, and what it would replace on GitHub.
+  function approval(ws) {
+    const a = ws && ws.approval;
+    if (!a) return null;
+    const sha = (s) => (s || "").slice(0, 12);
+    const commits = (n) => (n === 1 ? "1 commit" : `${n} commits`);
+    const whose = a.base ? "this workspace's base branch" : a.own ? "one of this workspace's own branches" : "not one of this workspace's own branches";
+    const lines = [`${a.branch} is ${whose}.`];
+    if (a.forced) {
+      lines.push(
+        `Its history on GitHub is replaced: ${sha(a.previous)} → ${sha(a.commit)}.` +
+          (a.discards ? ` Removed from the branch: ${commits(a.discards)} now on GitHub.` : "") +
+          (a.adds ? ` Added: ${commits(a.adds)} from the sandbox.` : ""),
+      );
+    } else if (a.previous) {
+      lines.push(`It moves forward from ${sha(a.previous)} to ${sha(a.commit)}` + (a.adds ? ` (${commits(a.adds)}).` : "."));
+    } else {
+      lines.push(`The branch does not exist on GitHub yet: it is created at ${sha(a.commit)}.`);
+    }
+    return {
+      id: a.id,
+      forced: !!a.forced,
+      title: `Claude asks to ${a.forced ? "force-push" : "push"} to ${a.branch}`,
+      lines,
+      note: "Claude waits for your answer until " + new Date(a.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + "; after that nothing is pushed.",
+      approve: a.forced ? "Approve force-push" : "Approve push",
+    };
+  }
+
+  // retryPrompt is the message "Request again" sends Claude for a push
+  // whose approval request expired: Claude pushes again, and Mosso asks
+  // again.
+  function retryPrompt(r) {
+    return (
+      `I did not answer Mosso's approval request in time. Request it again: call github_push with branch "${r.branch}", source "${r.source || "HEAD"}"` +
+      (r.force ? " and force: true" : "") +
+      ", exactly as before and without changing the commits. I am here to approve it."
+    );
+  }
+
+  return { pullRequests, action, approval, retryPrompt, toolName, toolSummary };
 })();
 
 if (typeof module !== "undefined") module.exports = GitHub;

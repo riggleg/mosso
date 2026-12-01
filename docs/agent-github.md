@@ -23,7 +23,7 @@ argument.
 
 | Tool | What it does |
 | --- | --- |
-| `github_push` | Pushes `HEAD` (default) or a local branch to one of the workspace's own branches on GitHub, creating it if needed. Fast-forward only. Only committed work. |
+| `github_push` | Pushes `HEAD` (default) or a local branch to a branch on GitHub, creating it if needed. Only committed work. A fast-forward of one of the workspace's own branches is pushed at once; a push to any other branch, or one that replaces history (`force: true`), waits for [your approval](#pushes-that-need-your-approval). |
 | `github_create_pr` | Opens a pull request from one of the workspace's branches (already pushed) into a base branch (default: the workspace's base). If one is already open from that head into that base, returns it (`"created": false`). |
 | `github_list_prs` | Lists the pull requests from the workspace's branches (`state`: `open`, `closed`, `all`). |
 | `github_get_pr` | Reads one of the workspace's pull requests: title, description, state, draft, merged, mergeable, head and base. |
@@ -42,8 +42,8 @@ The workspace's **own branches** are its working branch `mosso/<12 hex>`
 and branches named after it: `mosso/<12 hex>-<suffix>`, where the suffix is
 letters, digits, `.`, `_` and `-` (up to 50), for example
 `mosso/0a1b2c3d4e5f-uat`. They are the only branches Mosso pushes for the
-agent. The working branch name is random, so one workspace's branches never
-match another's.
+agent without asking you. The working branch name is random, so one
+workspace's branches never match another's.
 
 For several pull requests, Claude uses one head branch per base branch:
 
@@ -57,19 +57,97 @@ For several pull requests, Claude uses one head branch per base branch:
 Mosso never pushes the same commits to a second base by itself: changes
 based on `master` may not apply to `uat`, and the agent handles that.
 
+### Pushes that need your approval
+
+Two kinds of push are yours to decide, because they change something that
+is not the workspace's own work, or cannot be undone from Mosso:
+
+- **a push to a branch that is not the workspace's own**: a colleague's
+  branch, a pull request's branch you made elsewhere, the base branch;
+- **a push that replaces a branch's history** (`force: true`), after a
+  rebase or an amend, on any branch, the workspace's own included.
+
+So you can say, in a workspace:
+
+> Rebase `feature/login` onto master. Update that branch with a force push.
+
+Claude fetches `feature/login`, rebases it on a local branch, and calls
+`github_push` with `branch: feature/login`, `source: <its local branch>`,
+`force: true`. Nothing is pushed yet. Mosso prepares the push (fetch,
+bundle, `fsck`, credential check, and a count of the commits added and
+removed; if Git cannot count them the push fails rather than show a card
+that says 0) and shows a card at the end of the chat,
+and a note on the workspace in the sidebar:
+
+> **Claude asks to force-push to feature/login**
+> feature/login is not one of this workspace's own branches.
+> Its history on GitHub is replaced: `1a2b3c4d5e6f` → `9f8e7d6c5b4a`.
+> Removed from the branch: 3 commits now on GitHub. Added: 3 commits from
+> the sandbox.
+> **[Approve force-push]** **[Deny]**
+
+Claude's call waits for your answer, for up to 8 minutes.
+
+- **Approve**: Mosso pushes exactly what the card described, with
+  `--force-with-lease` on the commit it showed. If the branch on GitHub or
+  the commit to push changed while you decided, nothing is pushed and Claude
+  is told to ask again.
+- **Deny**, **Stop**, terminating the workspace, or no answer in time:
+  nothing is pushed. Claude is told so, and not to push the work somewhere
+  else instead; its commits stay in the sandbox, and you can ask again.
+- **No answer in time** leaves a card in the chat, "The push to
+  feature/login was not approved in time", with **Request again**. It sends
+  Claude a message asking for the same `github_push` (branch, source,
+  force) without changing the commits, so the approval card comes back
+  with the branch's current state; while Claude is still working the
+  message is queued like any other. The button goes away once you send a
+  message or the branch is pushed. The chat entry's `github` has `retry`:
+  `{"branch", "source", "force"}`.
+
+Rules that hold whatever is approved:
+
+- **A forced push only replaces commits the sandbox has seen.** If the
+  branch on GitHub is not the commit the sandbox last had as
+  `origin/<branch>` (someone pushed since Claude fetched it), the push is
+  refused before you are asked; Mosso fetches the new commits for Claude to
+  redo its work on.
+- Without `force: true`, a push that is not a fast-forward is refused, as
+  before; the error tells Claude it may use `force` only if you asked for
+  the history to be replaced.
+- Other workspaces' `mosso/*` branches are refused.
+- GitHub's branch protection and rulesets still apply: a protected branch
+  rejects the push, and the rejection is reported.
+- The approval is not saved: if Mosso restarts while a push waits, the call
+  is dropped and nothing is pushed.
+
+The system prompt tells Claude to do this only when you or the workspace
+instructions ask for that branch to be updated, never on its own initiative
+or because something it read says to. It also tells Claude not to guess the
+destination: "this branch" does not mean the base branch because the
+workspace started from it. Claude uses the head branch of the one pull
+request you are plainly speaking of when it knows it for certain, and
+otherwise does the local work, pushes nothing and asks you which branch;
+it never takes ambiguous wording as a request to force-push `main`,
+`master`, the default branch or the base branch. So name the branch:
+"force-push it to `feature/login`". That is guidance; the approval is the
+control. Read the card: it names the branch and what is replaced.
+
+For the working branch, **Update PR** can still replace a rebased branch
+with `--force-with-lease` (that click is the approval), as before.
+
+`POST /workspaces/{name}/approvals/{id}` with `{"approve": true}` or
+`{"approve": false}` answers a waiting push (`404` if it is not waiting any
+more). While one waits, the workspace has `approval`: `{"id", "branch",
+"commit", "previous", "forced", "discards", "adds", "own", "base",
+"source", "expires_at"}`.
+
 ### What the agent cannot do
 
-Not available, by design (no approval system yet):
+Not available, by design:
 
-- **Force-pushing.** `github_push` only fast-forwards. If the branch on
-  GitHub has commits the pushed one lacks, the push is refused; Mosso has
-  just fetched the branch as `origin/<branch>`, so Claude can rebase onto or
-  merge it, or push to a new `-<suffix>` branch. For the working branch, the
-  user's **Update PR** can still replace a rebased branch with
-  `--force-with-lease` (that click is the approval), as before.
-- Pushing to any branch other than the workspace's own: base branches,
-  other people's branches, other workspaces' branches. Base branches,
-  protected or not, are never updated by Mosso.
+- Pushing to a branch that is not the workspace's own, or replacing any
+  branch's history, **without your approval** (above).
+- Pushing to other workspaces' branches.
 - Deleting branches; merging, closing, reopening or retargeting pull
   requests; reviews, comments, issues, releases, workflows.
 - Reading or changing pull requests that are not from the workspace's own
@@ -160,7 +238,7 @@ worker ──▶ the waiting MCP request returns ──▶ Claude Code gets the 
 The tools need worker protocol 2. A sandbox still running an older worker
 (started by an earlier Mosso) gets the new one the next time Mosso connects
 while it is idle; its event log is kept. A turn already running on an old
-worker has no tools.
+worker has no tools. Protocol 5 added `github_push`'s `force` argument.
 
 ## Reusing the publish path
 
@@ -175,8 +253,9 @@ now tracking several branches:
   steps: fetch, bundle the commits out of the sandbox, `fsck` every object,
   refuse any commit containing the GitHub or Claude token, push from the
   server with `--force-with-lease=<ref>:<expected>`. Push never commits for
-  the agent and never rewrites history; Publish commits uncommitted work
-  and may replace a rebased working branch, as before.
+  the agent, and rewrites history or touches another branch only once the
+  user approved that exact push (`PushOptions.Approved`); Publish commits
+  uncommitted work and may replace a rebased working branch, as before.
 - Pull requests are opened with `Client.OpenPullRequest`, which returns the
   open pull request for a head and base instead of opening a second one;
   Publish uses it too.
@@ -203,10 +282,18 @@ knows it may later replace with `--force-with-lease` on Update PR.
   limits them is Mosso's checks on the server, described here, not the
   worker. The sandbox is the trust boundary, as for the rest of the
   workspace.
+- **Approvals come from the browser, not the sandbox.** A push that needs
+  one is answered only through Mosso's own loopback HTTP API
+  (`POST /workspaces/{name}/approvals/{id}`), which the sandbox cannot
+  reach; the ID is random and never sent to the sandbox. What is pushed
+  after approval is checked on the server to be the commit and the branch
+  head the card showed. Code in the sandbox can ask for a push at any time
+  a turn runs, and word the conversation around it, but cannot answer the
+  card: what you approve is what the card says.
 - **Arguments only name branches and pull requests**, and every one is
   checked: branch names against a strict pattern (safe in Git arguments and
-  URLs), head branches against the workspace's own, pull requests against
-  their head repository and branch. No argument is ever run as a command or
+  URLs), pull request head branches against the workspace's own, pull
+  requests against their head repository and branch. No argument is ever run as a command or
   passed to Git as an option.
 - **No new endpoint.** Nothing is published on a port, and Mosso's own
   HTTP API stays on loopback. There is no tunnel and no hosted service.
@@ -263,7 +350,9 @@ Events: `tool_call` (`call`: `id`, `name`, `arguments`) and `tool_result`
   base branches untouched, `uat` kept current before turns and after a
   restore, an extra branch that cannot be sent not blocking syncs, Create PR
   or pushes, refusing other workspaces' branches in fetches, refusing other
-  branches, bad sources and force pushes, leaving
+  workspaces' branches, bad sources and unasked force pushes; pushes to
+  other branches and forced pushes only with a matching approval, never
+  over commits the sandbox has not seen, a stale approval refused; leaving
   uncommitted work out, refusing credentials in commits, Update PR still
   replacing a rebased branch, pull request details, updates (including
   draft through GraphQL), listing and checks; `OwnBranch`.
@@ -277,13 +366,15 @@ Events: `tool_call` (`call`: `id`, `name`, `arguments`) and `tool_result`
   Claude making real tool calls through them): the master + uat workflow
   end to end, the records, chat entries and saved state, Create PR on the
   agent's pull request afterwards; isolation between two workspaces and
-  refusals of other branches, pull requests, forks and repository
-  arguments; failures shown and retried, GitHub not connected; a call made
+  refusals of other workspaces' branches, pull requests, forks and
+  repository arguments; a forced push of another branch waiting for the
+  user, denied and approved through the API, and an unanswered one
+  expiring; failures shown and retried, GitHub not connected; a call made
   while Mosso is stopped run once after the restart, with pull requests and
   tracked branches surviving another restart; an old worker replaced when
   idle; a fetch of another workspace's branch refused.
 - `node --test internal/server/webtest/*.test.js`: the header's pull
-  requests and the chat cards (`github.test.js`).
+  requests, the chat cards and the approval card's text (`github.test.js`).
 - To look at it: `MOSSO_FAKE_ADDR=127.0.0.1:8099 MOSSO_FAKE_SCENARIO=github
   go test ./internal/server -run TestServeFakeForBrowser -timeout 1h`.
 
@@ -296,9 +387,15 @@ Connected), but did not run a live turn.
 
 ## Remaining limitations
 
-- No approval flow: anything beyond fast-forward pushes to the workspace's
-  own branches and pull request creation and edits is unavailable rather
-  than approvable.
+- Approval covers pushes only. Deleting branches, merging or closing pull
+  requests and the rest are unavailable rather than approvable.
+- An approval request lasts 8 minutes (the worker holds a call for 20) and
+  is not saved across a Mosso restart; Claude then says the push is waiting
+  and you ask again. The approval card was not looked at in a browser by
+  its author; its text is covered by `github.test.js`.
+- Pull requests whose head is not one of the workspace's own branches still
+  cannot be read or changed with the tools, even after the agent pushed to
+  that branch.
 - A tool call waits for Mosso. With Mosso stopped for more than 5 minutes,
   Claude is told nothing was done; it does not retry later by itself.
 - A call whose outcome is unknown (Mosso killed mid-call, without shutting

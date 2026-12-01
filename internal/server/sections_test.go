@@ -829,3 +829,29 @@ func TestInstructionsPrompt(t *testing.T) {
 		}
 	}
 }
+
+// TestGitPromptDoesNotGuessTheDestinationBranch: asked to update "this
+// branch", Claude must not take the base branch (or main) as the
+// destination because the workspace started from it; it uses an
+// unambiguous pull request head, or asks.
+func TestGitPromptDoesNotGuessTheDestinationBranch(t *testing.T) {
+	for _, base := range []string{"main", "master", "feature/login"} {
+		p := gitPrompt(&workspace{Repo: "octo/widgets", Dir: "/vercel/sandbox/widgets", Branch: "mosso/0a1b2c3d4e5f", Base: base})
+		for _, want := range []string{
+			"Do not assume it is the base branch " + base + " because this workspace started from it",
+			"you know its head branch for certain",
+			"ask the user in your reply which branch to push to",
+			"Never conclude from wording like that that you should force-push main, master, the repository's default branch or the base branch " + base,
+			"only when the user named that branch and asked for the force push in so many words",
+		} {
+			if !strings.Contains(p, want) {
+				t.Errorf("base %s: the prompt lacks %q", base, want)
+			}
+		}
+		for _, not := range []string{"they mean " + base, `"branch": "` + base + `"`} {
+			if strings.Contains(p, not) {
+				t.Errorf("base %s: the prompt still infers the base branch: %q", base, not)
+			}
+		}
+	}
+}

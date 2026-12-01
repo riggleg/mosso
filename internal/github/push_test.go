@@ -166,10 +166,26 @@ func TestPushRefusesOtherBranchesAndForce(t *testing.T) {
 	writeFile(t, filepath.Join(e.opts.Dir, "README.md"), "mine\n")
 	e.git(t, "commit", "--quiet", "-am", "Mine")
 
-	for _, branch := range []string{"main", "uat", "mosso/0123456789ab", e.opts.Branch + "-", e.opts.Branch + "-a/b", "--force", ""} {
+	// Other workspaces' branches and bad names are refused outright.
+	for _, branch := range []string{"mosso/0123456789ab", e.opts.Branch + "-", e.opts.Branch + "-a/b"} {
 		if _, err := e.push(t, branch, ""); err == nil || !strings.Contains(err.Error(), "own branches") {
 			t.Errorf("push to %q: err = %v, want a refusal", branch, err)
 		}
+	}
+	for _, branch := range []string{"--force", "", "a..b"} {
+		if _, err := e.push(t, branch, ""); err == nil || !strings.Contains(err.Error(), "not a branch name") {
+			t.Errorf("push to %q: err = %v, want a refusal", branch, err)
+		}
+	}
+	// The repository's other branches are the user's to allow: nothing is
+	// pushed without their approval.
+	main := e.remote(t, "rev-parse", "refs/heads/main")
+	var need *ErrApprovalRequired
+	if _, err := e.push(t, "main", ""); !errors.As(err, &need) || need.Request.Branch != "main" || need.Request.Own || need.Request.Forced {
+		t.Fatalf("push to main: err = %v, want a request for approval", err)
+	}
+	if got := e.remote(t, "rev-parse", "refs/heads/main"); got != main {
+		t.Fatal("main was pushed without approval")
 	}
 	for _, source := range []string{"--all", "-f", "a..b", "HEAD~1"} {
 		if _, err := e.push(t, e.opts.Branch, source); err == nil || !strings.Contains(err.Error(), "source") {
@@ -199,7 +215,8 @@ func TestPushRefusesOtherBranchesAndForce(t *testing.T) {
 		t.Fatalf("the checkout changed: %q", got)
 	}
 
-	// A rewritten history is never force-pushed for the agent.
+	// A rewritten history is not force-pushed unless the agent asks to
+	// (and then only with approval: see TestPushWithApproval).
 	e.git(t, "commit", "--quiet", "--amend", "-m", "Mine, amended")
 	_, err = e.push(t, e.opts.Branch, "")
 	if !errors.Is(err, ErrNotFastForward) || !strings.Contains(err.Error(), "Update PR") {
@@ -231,6 +248,197 @@ func TestPushRefusesOtherBranchesAndForce(t *testing.T) {
 	}
 	if out, _ := gitCmd(e.gh.bare, "", nil, "branch", "--list", e.opts.Branch+"-leak"); out != "" {
 		t.Fatal("the leaking branch was pushed")
+	}
+}
+
+// commitOnRemote adds a commit to an existing branch on the fake GitHub, as
+// someone else would, and returns it.
+func (e *workspaceEnv) commitOnRemote(t *testing.T, branch, file, content string) string {
+	t.Helper()
+	work := t.TempDir()
+	runGit(t, work, "", "clone", "--quiet", "--branch", branch, e.gh.bare, ".")
+	writeFile(t, filepath.Join(work, file), content)
+	runGit(t, work, "", "add", "-A")
+	runGit(t, work, "", "commit", "--quiet", "-m", "Someone else: "+file)
+	runGit(t, work, "", "push", "--quiet", "origin", branch)
+	return runGit(t, work, "", "rev-parse", "HEAD")
+}
+
+// TestPushWithApproval is "rebase this branch and force-push it" for a
+// branch that is not the workspace's own: the agent fetches it, rewrites it
+// on a local branch and pushes it back with force. Nothing reaches GitHub
+// until the user has approved exactly that push, and never over commits
+// the sandbox has not seen.
+func TestPushWithApproval(t *testing.T) {
+	e := newWorkspace(t, false)
+	ctx := context.Background()
+	tok := Token(testGitHubToken)
+	feature := e.addRemoteBranch(t, "feature", "feature.txt", "theirs\n")
+	remoteHead := func() string { return e.remote(t, "rev-parse", "refs/heads/feature") }
+	push := func(opts PushOptions) (*Pushed, error) {
+		opts.Branch, opts.Source = "feature", "work"
+		return e.mirror.Push(ctx, tok, opts)
+	}
+
+	if _, err := e.mirror.Fetch(ctx, tok, "feature"); err != nil {
+		t.Fatal(err)
+	}
+	e.git(t, "checkout", "--quiet", "-b", "work", "origin/feature")
+	e.git(t, "commit", "--quiet", "--amend", "-m", "feature, rewritten")
+	head := e.git(t, "rev-parse", "HEAD")
+
+	// Without force, a rewrite is refused, and the agent is told how.
+	if _, err := push(PushOptions{}); !errors.Is(err, ErrNotFastForward) || !strings.Contains(err.Error(), "force: true") {
+		t.Fatalf("err = %v, want ErrNotFastForward", err)
+	}
+	// With force, the user is asked first.
+	var need *ErrApprovalRequired
+	_, err := push(PushOptions{Force: true})
+	if !errors.As(err, &need) {
+		t.Fatalf("err = %v, want a request for approval", err)
+	}
+	want := PushRequest{Branch: "feature", Commit: head, Previous: feature, Forced: true, Discards: 1, Adds: 1}
+	if need.Request != want {
+		t.Fatalf("request = %+v, want %+v", need.Request, want)
+	}
+	if remoteHead() != feature {
+		t.Fatal("feature was pushed without approval")
+	}
+
+	// An approval is for one push: not for a commit made after it.
+	approved := need.Request
+	e.git(t, "commit", "--quiet", "--amend", "-m", "feature, rewritten again")
+	head = e.git(t, "rev-parse", "HEAD")
+	if _, err := push(PushOptions{Force: true, Approved: &approved}); err == nil || !strings.Contains(err.Error(), "changed after the user was asked") {
+		t.Fatalf("err = %v, want a refusal of the stale approval", err)
+	}
+	if remoteHead() != feature {
+		t.Fatal("feature was pushed with a stale approval")
+	}
+	// Nor without force, whatever was approved.
+	approved.Commit = head
+	if _, err := push(PushOptions{Approved: &approved}); !errors.Is(err, ErrNotFastForward) {
+		t.Fatalf("err = %v, want ErrNotFastForward", err)
+	}
+
+	// Approved: the branch is replaced, and the sandbox sees it.
+	p, err := push(PushOptions{Force: true, Approved: &approved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Updated || !p.Forced || p.Commit != head || p.Previous != feature {
+		t.Fatalf("unexpected push: %+v", p)
+	}
+	if remoteHead() != head || e.git(t, "rev-parse", "origin/feature") != head {
+		t.Fatal("feature is not the pushed commit")
+	}
+	if !slices.Contains(e.mirror.Branches(), "feature") {
+		t.Fatal("feature is not tracked")
+	}
+
+	// Someone else pushes to the branch. A forced push would discard
+	// their commit, which the sandbox has not seen: refused, even though
+	// the agent asks to force. The sandbox is shown the commit.
+	theirs := e.commitOnRemote(t, "feature", "theirs.txt", "more\n")
+	e.git(t, "commit", "--quiet", "--amend", "-m", "feature, rewritten a third time")
+	if _, err := push(PushOptions{Force: true}); !errors.Is(err, ErrUnseenCommits) {
+		t.Fatalf("err = %v, want ErrUnseenCommits", err)
+	}
+	if remoteHead() != theirs || e.git(t, "rev-parse", "origin/feature") != theirs {
+		t.Fatal("their commit was replaced, or not shown to the sandbox")
+	}
+
+	// The agent rebuilds on top of it: a fast-forward of someone else's
+	// branch still needs approval, as it is not the workspace's own.
+	e.git(t, "reset", "--quiet", "--hard", "origin/feature")
+	writeFile(t, filepath.Join(e.opts.Dir, "mine.txt"), "mine\n")
+	e.git(t, "add", "mine.txt")
+	e.git(t, "commit", "--quiet", "-m", "Mine, on top")
+	head = e.git(t, "rev-parse", "HEAD")
+	if _, err := push(PushOptions{}); !errors.As(err, &need) || need.Request.Forced || need.Request.Adds != 1 || need.Request.Discards != 0 {
+		t.Fatalf("err = %v, want a request for approval of a fast-forward", err)
+	}
+	if p, err := push(PushOptions{Approved: &need.Request}); err != nil || p.Forced || remoteHead() != head {
+		t.Fatalf("approved fast-forward: %+v %v", p, err)
+	}
+
+	// The workspace's own branch: fast-forwards need no approval, a
+	// rewrite does.
+	e.git(t, "checkout", "--quiet", e.opts.Branch)
+	writeFile(t, filepath.Join(e.opts.Dir, "README.md"), "mine\n")
+	e.git(t, "commit", "--quiet", "-am", "Mine")
+	first, err := e.push(t, e.opts.Branch, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.git(t, "commit", "--quiet", "--amend", "-m", "Mine, amended")
+	own := PushOptions{Branch: e.opts.Branch, Force: true}
+	if _, err := e.mirror.Push(ctx, tok, own); !errors.As(err, &need) || !need.Request.Own || !need.Request.Forced || need.Request.Previous != first.Commit {
+		t.Fatalf("err = %v, want a request for approval", err)
+	}
+	own.Approved = &need.Request
+	if p, err := e.mirror.Push(ctx, tok, own); err != nil || !p.Forced || e.mirror.Pushed() != p.Commit {
+		t.Fatalf("approved rewrite of the working branch: %+v %v", p, err)
+	}
+}
+
+// TestCommitCountFailuresAreNotZero: the approval card shows how many
+// commits a push removes from the branch. When Git cannot count them, that
+// must be an error, not "0", which would say nothing is lost.
+func TestCommitCountFailuresAreNotZero(t *testing.T) {
+	e := newWorkspace(t, false)
+	ctx := context.Background()
+	tok := Token(testGitHubToken)
+	feature := e.addRemoteBranch(t, "feature", "feature.txt", "theirs\n")
+	if _, err := e.mirror.Fetch(ctx, tok, "feature"); err != nil {
+		t.Fatal(err)
+	}
+	main := e.remote(t, "rev-parse", "refs/heads/main")
+
+	// What it counts when Git answers.
+	if n, err := e.mirror.count(ctx, feature, main); err != nil || n != 1 {
+		t.Fatalf("count = %d, %v, want 1", n, err)
+	}
+	if n, err := e.mirror.count(ctx, main, feature); err != nil || n != 0 {
+		t.Fatalf("count = %d, %v, want a real 0", n, err)
+	}
+	// A commit Git does not have, and a Git that cannot run.
+	missing := strings.Repeat("d", 40)
+	if n, err := e.mirror.count(ctx, feature, missing); err == nil {
+		t.Fatalf("count against a missing commit = %d, want an error", n)
+	}
+	if n, err := e.mirror.count(ctx, missing, main); err == nil {
+		t.Fatalf("count of a missing commit = %d, want an error", n)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if n, err := e.mirror.count(cancelled, feature, main); err == nil {
+		t.Fatalf("count with Git unable to run = %d, want an error", n)
+	}
+
+	// In a push: Git on the server stops working between receiving the
+	// commit and counting (its objects are gone). The user is not asked
+	// to approve a push described with zeros, and nothing is pushed.
+	e.git(t, "checkout", "--quiet", "-b", "work", "origin/feature")
+	e.git(t, "commit", "--quiet", "--amend", "-m", "feature, rewritten")
+	realCount := countCommits
+	t.Cleanup(func() { countCommits = realCount })
+	countCommits = func(m *Mirror, ctx context.Context, commit string, not ...string) (int, error) {
+		return realCount(m, ctx, strings.Repeat("d", 40), not...)
+	}
+	_, err := e.mirror.Push(ctx, tok, PushOptions{Branch: "feature", Source: "work", Force: true})
+	var need *ErrApprovalRequired
+	if err == nil || errors.As(err, &need) || !strings.Contains(err.Error(), "could not count the commits") {
+		t.Fatalf("err = %v, want a count failure and no approval request", err)
+	}
+	if got := e.remote(t, "rev-parse", "refs/heads/feature"); got != feature {
+		t.Fatal("feature was pushed")
+	}
+	// With counting restored, the same push asks, with true counts.
+	countCommits = realCount
+	_, err = e.mirror.Push(ctx, tok, PushOptions{Branch: "feature", Source: "work", Force: true})
+	if !errors.As(err, &need) || need.Request.Discards != 1 || need.Request.Adds != 1 {
+		t.Fatalf("err = %v, want a request for approval with 1 discarded and 1 added", err)
 	}
 }
 

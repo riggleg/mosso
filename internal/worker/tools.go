@@ -37,16 +37,20 @@ var Tools = []Tool{
 	{
 		Name:  ToolPush,
 		Title: "Push to GitHub",
-		Description: "Push committed work from the sandbox to one of this workspace's own branches on GitHub, creating the branch if needed. " +
+		Description: "Push committed work from the sandbox to a branch of the repository on GitHub, creating the branch if needed. " +
 			"Mosso runs the push on its server with its own credentials; uncommitted changes are not pushed (commit first). " +
-			"Allowed branches: the workspace's working branch, or the working branch followed by \"-\" and a short suffix (for example <working branch>-uat), one per pull request target. " +
-			"Only fast-forwards: if the branch on GitHub has commits the pushed commit lacks, the push is refused (rebase onto or merge origin/<branch>, or push to a new branch). " +
-			"Re-pushing an unchanged commit is a no-op.",
+			"This workspace's own branches are the working branch, and the working branch followed by \"-\" and a short suffix (for example <working branch>-uat), one per pull request target: a fast-forward push to one of them happens at once. " +
+			"Two things need the user's approval, which Mosso asks for in its UI while this call waits (up to 8 minutes): pushing to any other branch (one the user or someone else made), and replacing a branch's history with force: true (after a rebase or an amend). " +
+			"Do either only when the user or the workspace instructions asked for that branch to be updated or force-pushed; otherwise push to one of the workspace's own branches. " +
+			"Without force, a push that is not a fast-forward is refused (rebase onto or merge origin/<branch>, or push to a new branch). " +
+			"A forced push only replaces the commit you last saw as origin/<branch>: github_fetch the branch before rewriting it. " +
+			"If the user declines or does not answer, nothing is pushed. Re-pushing an unchanged commit is a no-op.",
 		InputSchema: json.RawMessage(`{
   "type": "object",
   "properties": {
-    "branch": {"type": "string", "description": "Branch on GitHub to push to: the working branch (default) or <working branch>-<suffix>."},
-    "source": {"type": "string", "description": "What to push from the sandbox: HEAD (default) or the name of a local branch."}
+    "branch": {"type": "string", "description": "Branch on GitHub to push to: the working branch (default), <working branch>-<suffix>, or, with the user's approval, another branch of the repository."},
+    "source": {"type": "string", "description": "What to push from the sandbox: HEAD (default) or the name of a local branch."},
+    "force": {"type": "boolean", "description": "Replace the branch's history on GitHub if the push is not a fast-forward (force-with-lease). Needs the user's approval. Default false."}
   },
   "additionalProperties": false
 }`),
@@ -159,6 +163,7 @@ type (
 	PushArgs struct {
 		Branch string `json:"branch"`
 		Source string `json:"source"`
+		Force  bool   `json:"force"`
 	}
 	CreatePRArgs struct {
 		Title string `json:"title"`

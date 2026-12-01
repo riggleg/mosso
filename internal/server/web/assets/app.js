@@ -470,6 +470,7 @@ function renderSidebar() {
         sec ? h("span", { class: "ws-item-section", text: sec }) : null,
       ),
       h("div", { class: "ws-item-sub", text: past ? `${shortDate(w.created_at)} · ${branch}` : `${w.base} → ${branch}` }),
+      w.approval ? h("div", { class: "ws-item-sub ws-item-approval", text: "Waiting for your approval to push" }) : null,
     );
   };
   const groups = Sections.group(state.workspaces, state.sections);
@@ -847,6 +848,83 @@ function renderWorking() {
   }
 }
 
+// renderApproval shows a push Claude asked for that needs the user's
+// decision (replacing a branch's history, or a branch that is not the
+// workspace's own), with Approve and Deny. Claude's tool call waits for it.
+function renderApproval() {
+  const box = $("approval");
+  const v = GitHub.approval(state.ws);
+  box.classList.toggle("hidden", !v);
+  if (!v) {
+    box.replaceChildren();
+    state.shownApproval = null;
+    return;
+  }
+  const name = state.selected;
+  const busy = state.answeringApproval === v.id;
+  box.replaceChildren(
+    h(
+      "div",
+      { class: "entry approval-card" + (v.forced ? " forced" : "") },
+      h("strong", { text: v.title }),
+      ...v.lines.map((line) => h("span", { text: line })),
+      h("span", { class: "muted", text: v.note }),
+      h(
+        "span",
+        { class: "approval-actions" },
+        h("button", { class: "small primary", type: "button", disabled: busy, onclick: () => answerApproval(name, v.id, true), text: v.approve }),
+        h("button", { class: "small", type: "button", disabled: busy, onclick: () => answerApproval(name, v.id, false), text: "Deny" }),
+      ),
+    ),
+  );
+  if (state.shownApproval !== v.id) {
+    // New: bring it into view, it blocks Claude.
+    state.shownApproval = v.id;
+    box.scrollIntoView({ block: "nearest" });
+  }
+}
+
+// dropRetries removes the "Request again" buttons of expired approval
+// requests that something later in the chat made stale: any message of the
+// user's, or another push to the same branch.
+function dropRetries(branch) {
+  for (const b of document.querySelectorAll("#entries .request-again")) {
+    if (!branch || b.dataset.branch === branch) b.remove();
+  }
+}
+
+// requestAgain asks Claude to make a push again whose approval request
+// expired; while Claude is working the message is queued like any other.
+async function requestAgain(button, retry) {
+  const name = state.selected;
+  if (!name || isTerminated(state.ws)) return;
+  button.disabled = true;
+  try {
+    await api("POST", wsPath(name) + "/chat", { prompt: GitHub.retryPrompt(retry) });
+    button.textContent = "Requested";
+    hideBanner();
+  } catch (e) {
+    button.disabled = false;
+    showBanner("Could not ask Claude to push again: " + e.message);
+  } finally {
+    refreshList();
+  }
+}
+
+async function answerApproval(name, id, approve) {
+  state.answeringApproval = id;
+  render();
+  try {
+    await api("POST", wsPath(name) + "/approvals/" + encodeURIComponent(id), { approve });
+    hideBanner();
+  } catch (e) {
+    showBanner(e.status === 404 ? "That push is no longer waiting for approval; nothing was pushed by this click." : "Could not answer: " + e.message);
+  } finally {
+    state.answeringApproval = null;
+    refreshList();
+  }
+}
+
 // renderQueue shows the messages queued while Claude works at the end of
 // the chat, marked Queued, each with a Cancel button until it is sent.
 function renderQueue() {
@@ -903,6 +981,7 @@ function render() {
   if (hasWs) {
     renderHeader();
     renderWorking();
+    renderApproval();
     renderQueue();
     $("chat-empty").classList.toggle("hidden", state.entries.length > 0 || state.ws.status === "creating");
   }
@@ -977,6 +1056,9 @@ function renderEntry(e) {
   const box = $("entries");
   switch (e.type) {
     case "user":
+      // A message after an expired approval request: the user moved on,
+      // or asked again.
+      dropRetries();
       box.appendChild(
         h(
           "div",
@@ -1028,6 +1110,7 @@ function renderEntry(e) {
     case "github": {
       // Claude had Mosso push, or open or update a pull request.
       const a = GitHub.action(e.github);
+      dropRetries(e.github.branch);
       box.appendChild(
         h(
           "div",
@@ -1035,7 +1118,17 @@ function renderEntry(e) {
           h("strong", { text: a.heading }),
           a.link ? h("a", { href: a.link.url, target: "_blank", rel: "noopener noreferrer", text: a.link.text }) : null,
           a.detail ? h("span", { class: "muted", text: a.detail }) : null,
-          a.error ? h("span", { class: "pr-error", text: a.error }) : null,
+          a.error ? h("span", { class: a.retry ? "muted" : "pr-error", text: a.error }) : null,
+          a.retry
+            ? h("button", {
+                class: "small request-again",
+                type: "button",
+                "data-branch": a.retry.branch,
+                title: "Asks Claude to push again, so Mosso asks you to approve again",
+                onclick: (ev) => requestAgain(ev.target, a.retry),
+                text: "Request again",
+              })
+            : null,
         ),
       );
       break;
