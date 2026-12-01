@@ -155,6 +155,7 @@ func (s *Server) loadWorkspace(rec workspaceRecord) (*workspace, error) {
 		branches:     rec.Branches,
 		Queue:        rec.Queue,
 		QueuePaused:  rec.QueuePaused,
+		Title:        rec.Title,
 	}
 	if ws.PullRequest != nil && len(ws.PullRequests) == 0 {
 		// Saved before Mosso kept a list.
@@ -680,7 +681,7 @@ func (s *Server) saveLocked(ws *workspace) error {
 			BaseSHA: ws.BaseSHA, Dir: ws.Dir, Sandbox: ws.Sandbox, ExpiresAt: ws.ExpiresAt, PullRequest: ws.PullRequest,
 			Pushed: ws.pushed, SessionID: ws.chat.sessionID, LastSeq: ws.lastSeq, TaskRunning: ws.taskRunning,
 			QueuedPrompt: ws.queuedPrompt, PullRequests: ws.PullRequests, Branches: ws.branches,
-			Queue: ws.Queue, QueuePaused: ws.QueuePaused,
+			Queue: ws.Queue, QueuePaused: ws.QueuePaused, Title: ws.Title,
 		},
 	}
 	for _, a := range ws.attachments {

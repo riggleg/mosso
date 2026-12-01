@@ -143,6 +143,15 @@ func (f *fakeGitHubAPI) pullsAPI(w http.ResponseWriter, r *http.Request, reply f
 			pr["draft"] = strings.Contains(in.Query, "convertPullRequestToDraft")
 		}
 		reply(200, map[string]any{"data": map[string]any{}})
+	case strings.HasPrefix(p, repo+"/git/matching-refs/heads/"):
+		prefix := strings.TrimPrefix(p, repo+"/git/matching-refs/heads/")
+		out := []map[string]string{}
+		for b := range f.remote {
+			if strings.HasPrefix(b, prefix) {
+				out = append(out, map[string]string{"ref": "refs/heads/" + b})
+			}
+		}
+		reply(200, out)
 	case strings.HasPrefix(p, repo+"/git/ref/heads/"):
 		sha := f.remote[strings.TrimPrefix(p, repo+"/git/ref/heads/")]
 		if sha == "" {
@@ -316,8 +325,11 @@ func (f *fakeGitHubAPI) publish(m *github.Mirror, _ context.Context, gh *github.
 func fakeRepoSandbox() func(cmd map[string]any) string {
 	return func(cmd map[string]any) string {
 		args, _ := json.Marshal(cmd["args"])
-		if strings.Contains(string(args), "clone --quiet") {
+		switch {
+		case strings.Contains(string(args), "clone --quiet"):
 			return testBaseSHA + "\n"
+		case strings.Contains(string(args), "git branch -m"):
+			return "renamed\n"
 		}
 		return fakeClaude(cmd)
 	}
@@ -347,6 +359,7 @@ type testWorkspace struct {
 	Base        string `json:"base"`
 	BaseSHA     string `json:"base_sha"`
 	Branch      string `json:"branch"`
+	Title       string `json:"title"`
 	Dir         string `json:"dir"`
 	Model       string `json:"model"`
 	Status      string `json:"status"`

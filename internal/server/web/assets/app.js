@@ -461,15 +461,21 @@ function renderSidebar() {
     const sec = past ? sectionName(w.section_id) : "";
     return h(
       "button",
-      { type: "button", class: "ws-item" + (past ? " past" : "") + (w.name === state.selected ? " selected" : ""), title: `${w.repo} (${w.name})` + (sec ? `\nSection: ${sec}` : ""), onclick: () => select(w.name) },
+      {
+        type: "button",
+        class: "ws-item" + (past ? " past" : "") + (w.name === state.selected ? " selected" : ""),
+        title: (w.title ? `${w.title}\n` : "") + `${w.repo} (${w.name})\n${w.base} → ${w.branch}` + (sec ? `\nSection: ${sec}` : ""),
+        onclick: () => select(w.name),
+      },
       h(
         "div",
         { class: "ws-item-top" },
         h("span", { class: "dot " + w.status, title: statusLabel(w) }),
-        h("span", { class: "ws-item-repo", text: shortRepo(w.repo) }),
+        // The title Claude gave the workspace, or its repository until then.
+        h("span", { class: "ws-item-repo", text: w.title || shortRepo(w.repo) }),
         sec ? h("span", { class: "ws-item-section", text: sec }) : null,
       ),
-      h("div", { class: "ws-item-sub", text: past ? `${shortDate(w.created_at)} · ${branch}` : `${w.base} → ${branch}` }),
+      h("div", { class: "ws-item-sub", text: (past ? `${shortDate(w.created_at)} · ` : "") + (w.title ? `${shortRepo(w.repo)} · ${branch}` : past ? branch : `${w.base} → ${branch}`) }),
       w.approval ? h("div", { class: "ws-item-sub ws-item-approval", text: "Waiting for your approval to push" }) : null,
     );
   };
@@ -602,6 +608,10 @@ function renderHeader() {
   const repo = $("ws-repo");
   repo.textContent = ws.repo;
   repo.href = "https://github.com/" + ws.repo;
+  const title = $("ws-name");
+  title.textContent = ws.title || "";
+  title.title = ws.title ? "Title Claude gave this workspace" : "";
+  title.classList.toggle("hidden", !ws.title);
   $("ws-branch").textContent = `${ws.base} → ${ws.branch}`;
   $("ws-branch").title = "Base branch → working branch";
   const model = $("ws-model");

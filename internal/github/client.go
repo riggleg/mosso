@@ -226,6 +226,28 @@ func (c *Client) Branches(ctx context.Context, repo string) ([]string, error) {
 	return names, nil
 }
 
+// BranchesWithPrefix returns the branches of repo whose names start with
+// prefix (as text: "feature/x" matches "feature/x-1" and "feature/xyz").
+func (c *Client) BranchesWithPrefix(ctx context.Context, repo, prefix string) ([]string, error) {
+	if !ValidBranch(prefix) {
+		return nil, fmt.Errorf("%q is not a branch name Mosso accepts", prefix)
+	}
+	var refs []struct {
+		Ref string `json:"ref"`
+	}
+	// ValidBranch keeps the prefix safe in the path.
+	if err := c.do(ctx, http.MethodGet, "/repos/"+repo+"/git/matching-refs/heads/"+prefix, nil, &refs); err != nil {
+		return nil, fmt.Errorf("list branches of %s: %w", repo, err)
+	}
+	names := make([]string, 0, len(refs))
+	for _, r := range refs {
+		if name, ok := strings.CutPrefix(r.Ref, "refs/heads/"); ok {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
 // BranchHead returns the commit branch points to in repo, or an error that
 // IsNotFound recognizes if there is no such branch.
 func (c *Client) BranchHead(ctx context.Context, repo, branch string) (string, error) {

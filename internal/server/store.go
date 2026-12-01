@@ -130,6 +130,8 @@ type workspaceState struct {
 	// whether they are paused (see queue.go).
 	Queue       []queuedMessage `json:"queue,omitempty"`
 	QueuePaused string          `json:"queue_paused,omitempty"`
+	// Title is the workspace's title in the sidebar (see workspace.Title).
+	Title string `json:"title,omitempty"`
 }
 
 // store keeps workspaces and their chats in a SQLite database. It is the

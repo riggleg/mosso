@@ -17,7 +17,8 @@ The manual **Create PR** / **Update PR** button works as before.
 
 ## The tools
 
-Claude Code sees them as the `mosso` MCP server (`mcp__mosso__github_*`).
+Claude Code sees them as the `mosso` MCP server (`mcp__mosso__github_*`,
+and `mcp__mosso__name_workspace`).
 Every one acts on the workspace's own repository; none takes a repository
 argument.
 
@@ -30,6 +31,7 @@ argument.
 | `github_update_pr` | Changes the title, description or draft status of one of the workspace's open pull requests. |
 | `github_checks` | Reads the CI results (check runs and commit statuses) of one of the workspace's pull requests, or of a branch, with a summary: `success`, `failure`, `pending`, `none` or `unknown`, and `complete`. If either kind of result cannot be read (`complete: false`, see `missing`), it never reports `success` or `none`: the state is `unknown` unless a visible check failed or is still running. |
 | `github_fetch` | Fetches a branch (for example `uat`) into the sandbox as `origin/<branch>`, and keeps it current before every turn. `git fetch` cannot do this in the sandbox for a private repository. Other workspaces' `mosso/*` branches are refused. |
+| `name_workspace` | Sets the workspace's **title** (up to 80 characters, shown in the sidebar and header) and/or **renames the working branch** (see [Naming the workspace](#naming-the-workspace)). |
 
 Errors are written for Claude to act on: each says what was refused or
 failed and what to do next (push first, rebase onto `origin/<branch>`, push
@@ -42,8 +44,41 @@ The workspace's **own branches** are its working branch `mosso/<12 hex>`
 and branches named after it: `mosso/<12 hex>-<suffix>`, where the suffix is
 letters, digits, `.`, `_` and `-` (up to 50), for example
 `mosso/0a1b2c3d4e5f-uat`. They are the only branches Mosso pushes for the
-agent without asking you. The working branch name is random, so one
-workspace's branches never match another's.
+agent without asking you. The working branch name starts out random, so one
+workspace's branches never match another's; once Claude renames it (below),
+the own branches are the new name and `<new name>-<suffix>`.
+
+### Naming the workspace
+
+A new workspace's working branch is `mosso/<12 hex>` and it has no title.
+Until it has both a title and a non-random branch, every turn's system
+prompt asks Claude to call `name_workspace` in its first turn, before
+pushing, with a short title of the work and a meaningful branch name. The
+branch follows the naming convention in the workspace's **agent
+instructions** or your messages if there is one (for example *"Name
+branches `feature/<JIRA key>-<summary>`"*); otherwise Claude uses
+`mosso/<short-kebab-case-summary>`, such as `mosso/fix-login-redirect`.
+You can also ask Claude to rename the workspace or its branch at any time.
+
+Renaming is safe by construction, because own branches are pushed without
+your approval:
+
+- Only a working branch that was never pushed can be renamed: not after
+  Create PR or `github_push` sent it (or a `<branch>-<suffix>` branch) to
+  GitHub, nor once the workspace has a pull request. Claude is told to ask
+  you to rename it on GitHub instead. The title can always change.
+- The new name must not exist on GitHub, and no branch there may be
+  `<new name>-<suffix>` (renaming to `release` while `release-1.0` exists
+  is refused); it must not be the base branch.
+- It must not overlap another Mosso workspace's branches in the same
+  repository in either direction (equal, or one being the other plus
+  `-<suffix>`). One rename runs at a time across the server.
+- Mosso renames the local branch in the sandbox's checkout too, if it still
+  has the old name.
+
+The chat shows a card for each change (**Titled the workspace "…"; Renamed
+the working branch mosso/… → feature/…**). The title and branch are saved
+with the workspace (`title` in its JSON state, `branch` in its row).
 
 For several pull requests, Claude uses one head branch per base branch:
 
@@ -318,7 +353,8 @@ fine-grained tokens with Pull requests: Read and write can do. A classic token's
 ## In the web UI
 
 - Claude's calls show in the chat like its other tools (**GitHub · push**,
-  **GitHub · create_pr**, …) with their arguments and results.
+  **GitHub · create_pr**, **Mosso · name workspace**, …) with their
+  arguments and results.
 - Each change on GitHub (a push, a pull request opened or updated) and each
   failed attempt adds a card to the chat, with the pull request's link, or
   the error in red.
@@ -393,6 +429,9 @@ Connected), but did not run a live turn.
   is not saved across a Mosso restart; Claude then says the push is waiting
   and you ask again. The approval card was not looked at in a browser by
   its author; its text is covered by `github.test.js`.
+- A working branch that was pushed cannot be renamed by Mosso (GitHub's
+  rename API, which also moves open pull requests, is not used yet); you
+  rename it on GitHub, and the workspace keeps pushing to the old name.
 - Pull requests whose head is not one of the workspace's own branches still
   cannot be read or changed with the tools, even after the agent pushed to
   that branch.

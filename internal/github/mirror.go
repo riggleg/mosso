@@ -68,7 +68,8 @@ type Mirror struct {
 
 	// session is the sandbox session commands run in. It has its own
 	// lock so pointing the Mirror at a resumed session never waits for a
-	// Git operation in progress.
+	// Git operation in progress. The lock also guards opts.Branch for
+	// Options; Rename changes it holding both locks.
 	sessMu  sync.Mutex
 	session string
 
@@ -90,7 +91,7 @@ type MirrorOptions struct {
 	Repo    string // owner/repo
 	Base    string // base branch
 	BaseSHA string // commit the checkout was cloned at
-	Branch  string // working branch, mosso/*
+	Branch  string // working branch: mosso/<random> at first; see Rename
 	Dir     string // checkout in the sandbox
 	// Pushed is the working branch head Mosso last pushed, when a saved
 	// workspace is restored; empty for a new one.
@@ -115,8 +116,9 @@ var ownSuffix = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,49}$`)
 // branch is working: it is the working branch itself, or the working branch
 // followed by "-" and a short suffix (letters, digits, ".", "_", "-"), such
 // as "mosso/0a1b2c3d4e5f-uat". These are the only branches Mosso pushes for
-// the workspace without asking the user. Working branches are random, so
-// one workspace's branches never match another's.
+// the workspace without asking the user. New working branches are random,
+// so one workspace's branches never match another's; a workspace renamed
+// with Rename is checked by the caller against the others first.
 func OwnBranch(working, branch string) bool {
 	if branch == working {
 		return ValidBranch(branch)
@@ -132,7 +134,7 @@ func NewMirror(vc *vercel.Client, sandboxSession string, opts MirrorOptions) (*M
 	switch {
 	case !ValidRepo(opts.Repo):
 		return nil, errors.New("mirror: invalid repository")
-	case !ValidBranch(opts.Base) || !ValidBranch(opts.Branch) || !strings.HasPrefix(opts.Branch, BranchPrefix):
+	case !ValidBranch(opts.Base) || !ValidBranch(opts.Branch) || opts.Branch == opts.Base:
 		return nil, errors.New("mirror: invalid branch")
 	case !shaPattern.MatchString(opts.BaseSHA):
 		return nil, errors.New("mirror: invalid base commit")
@@ -185,8 +187,70 @@ func (m *Mirror) Branches() []string {
 	return slices.Clone(m.extra)
 }
 
-// Options returns the workspace the Mirror was created for.
-func (m *Mirror) Options() MirrorOptions { return m.opts }
+// Options returns the workspace the Mirror was created for, with its
+// current working branch.
+func (m *Mirror) Options() MirrorOptions {
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	return m.opts
+}
+
+// ErrBranchPublished means the working branch cannot be renamed any more:
+// it, or another of the workspace's own branches, is already on GitHub.
+var ErrBranchPublished = errors.New("the working branch has already been pushed to GitHub")
+
+// renameScript renames the local working branch in the checkout, if it
+// still has the old name and the new one is free, and forgets the old
+// branch's origin ref. Parameters arrive as "$@".
+const renameScript = `set -euo pipefail
+old=$1 new=$2
+if git show-ref --verify --quiet "refs/heads/$old" && ! git show-ref --verify --quiet "refs/heads/$new"; then
+  git branch -m "$old" "$new"
+fi
+git update-ref -d "refs/remotes/origin/$old" 2>/dev/null || true
+echo renamed`
+
+// Rename makes branch the working branch instead of the current one, in
+// the Mirror and in the sandbox's checkout (the local branch, if it still
+// has the old name). It only renames a working branch that was never
+// pushed: once it, or one of the workspace's other own branches, is on
+// GitHub, it returns ErrBranchPublished. The caller checks that branch is
+// free on GitHub and does not overlap another workspace's branches (see
+// OwnBranch).
+func (m *Mirror) Rename(ctx context.Context, branch string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	old := m.opts.Branch
+	switch {
+	case branch == old:
+		return nil
+	case !ValidBranch(branch) || strings.HasPrefix(branch, "-"):
+		return fmt.Errorf("rename: %q is not a branch name Mosso accepts", branch)
+	case branch == m.opts.Base || slices.Contains(m.extra, branch):
+		return fmt.Errorf("rename: %s is already one of the branches this workspace uses", branch)
+	case m.pushed != "" || m.seen[old] != "":
+		return ErrBranchPublished
+	}
+	for _, b := range m.extra {
+		if OwnBranch(old, b) || OwnBranch(branch, b) {
+			return ErrBranchPublished
+		}
+	}
+	res, err := m.vc.Run(ctx, m.sandboxSession(), vercel.Command{
+		Name: "bash", Args: []string{"-c", renameScript, "rename", old, branch}, Cwd: m.opts.Dir,
+	})
+	if err != nil {
+		return fmt.Errorf("rename the branch in the sandbox: %w", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "renamed") {
+		return fmt.Errorf("rename the branch in the sandbox: exit code %d: %s", res.ExitCode, tail(res.Stderr))
+	}
+	m.sessMu.Lock()
+	m.opts.Branch = branch
+	m.sessMu.Unlock()
+	delete(m.seen, old)
+	return nil
+}
 
 // SetSandboxSession points the Mirror at a new session of the same sandbox,
 // after the sandbox was resumed. The checkout is the same filesystem.

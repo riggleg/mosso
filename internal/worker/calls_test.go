@@ -345,7 +345,7 @@ func TestMCPServer(t *testing.T) {
 			t.Fatalf("tool %v", tm)
 		}
 	}
-	want := []string{ToolPush, ToolCreatePR, ToolListPRs, ToolGetPR, ToolUpdatePR, ToolChecks, ToolFetch}
+	want := []string{ToolPush, ToolCreatePR, ToolListPRs, ToolGetPR, ToolUpdatePR, ToolChecks, ToolFetch, ToolNameWorkspace}
 	if list["id"] != "two" || !slices.Equal(names, want) {
 		t.Fatalf("tools = %v", names)
 	}

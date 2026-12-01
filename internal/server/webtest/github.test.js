@@ -68,6 +68,8 @@ test("the agent's GitHub operations show what changed, or the error", () => {
 test("Claude's calls of Mosso's tools are labelled", () => {
   assert.strictEqual(GitHub.toolName("mcp__mosso__github_create_pr"), "GitHub · create_pr");
   assert.strictEqual(GitHub.toolName("Bash"), "Bash");
+  assert.strictEqual(GitHub.toolName("mcp__mosso__name_workspace"), "Mosso · name workspace");
+  assert.strictEqual(GitHub.toolSummary("mcp__mosso__name_workspace", { title: "Fix login", branch: "fix/login" }), "Fix login · fix/login");
   assert.strictEqual(GitHub.toolSummary("mcp__mosso__github_create_pr", { head: "mosso/x-uat", base: "uat", title: "Fix" }), "mosso/x-uat → uat: Fix");
   assert.strictEqual(GitHub.toolSummary("mcp__mosso__github_push", {}), "HEAD → working branch");
   assert.strictEqual(GitHub.toolSummary("mcp__mosso__github_push", { branch: "feature/x", source: "rebased", force: true }), "rebased → feature/x (force)");

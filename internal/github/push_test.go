@@ -654,3 +654,49 @@ func TestFetchRefusesOtherWorkspacesBranches(t *testing.T) {
 		t.Fatal("another workspace's branch reached the sandbox")
 	}
 }
+
+func TestRenameWorkingBranch(t *testing.T) {
+	e := newWorkspace(t, true)
+	ctx := context.Background()
+	old := e.opts.Branch
+	e.addRemoteBranch(t, "feature/login-2", "x.txt", "x\n")
+	got, err := e.gh.client().BranchesWithPrefix(ctx, testRepo, "feature/login")
+	if err != nil || len(got) != 1 || got[0] != "feature/login-2" {
+		t.Fatalf("BranchesWithPrefix = %v, %v", got, err)
+	}
+	if got, err := e.gh.client().BranchesWithPrefix(ctx, testRepo, "nothing/here"); err != nil || len(got) != 0 {
+		t.Fatalf("BranchesWithPrefix = %v, %v", got, err)
+	}
+
+	for _, bad := range []string{"main", "-x", "a..b"} {
+		if err := e.mirror.Rename(ctx, bad); err == nil {
+			t.Fatalf("Rename(%q) succeeded", bad)
+		}
+	}
+	if err := e.mirror.Rename(ctx, "fix/readme"); err != nil {
+		t.Fatal(err)
+	}
+	if b := e.mirror.Options().Branch; b != "fix/readme" {
+		t.Fatalf("working branch = %s", b)
+	}
+	if b := e.git(t, "branch", "--show-current"); b != "fix/readme" {
+		t.Fatalf("checked out %s", b)
+	}
+	if OwnBranch("fix/readme", old) {
+		t.Fatal("the old branch is still the workspace's")
+	}
+
+	// Publishing pushes the new name and opens its pull request.
+	writeFile(t, filepath.Join(e.opts.Dir, "README.md"), "# renamed\n")
+	pub, err := e.publish(t, "Rename")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pub.Branch != "fix/readme" || e.remote(t, "rev-parse", "refs/heads/fix/readme") != pub.Commit {
+		t.Fatalf("published %+v", pub)
+	}
+	// Once pushed, the branch keeps its name.
+	if err := e.mirror.Rename(ctx, "fix/readme-again"); !errors.Is(err, ErrBranchPublished) {
+		t.Fatalf("Rename after publish = %v", err)
+	}
+}

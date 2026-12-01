@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -275,6 +276,9 @@ func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, to
 	if stopped {
 		return errors.New("stopped before it started")
 	}
+	s.mu.Lock()
+	system := workspacePrompt(ws)
+	s.mu.Unlock()
 	attsJSON, _ := json.Marshal(atts)
 	if len(atts) == 0 {
 		attsJSON = nil
@@ -285,7 +289,7 @@ func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, to
 		Prompt:       claudePrompt(prompt, atts),
 		SessionID:    sid,
 		Dir:          ws.Dir,
-		SystemPrompt: workspacePrompt(ws),
+		SystemPrompt: system,
 		Model:        ws.Model,
 		Token:        token.Reveal(),
 	}
@@ -601,12 +605,15 @@ func (s *Server) syncBeforeTurn(ctx context.Context, ws *workspace) {
 		}
 		return
 	}
+	s.mu.Lock()
+	branch := ws.Branch
+	s.mu.Unlock()
 	var moved []string
 	if b, a := synced.Before.Base, synced.After.Base; b != a {
 		moved = append(moved, fmt.Sprintf("origin/%s moved %s → %s", ws.Base, short(b), short(a)))
 	}
 	if b, a := synced.Before.Branch, synced.After.Branch; b != a && a != "" {
-		moved = append(moved, fmt.Sprintf("origin/%s moved %s → %s", ws.Branch, short(b), short(a)))
+		moved = append(moved, fmt.Sprintf("origin/%s moved %s → %s", branch, short(b), short(a)))
 	}
 	if len(moved) > 0 {
 		s.addEntry(ws.chat, chatEntry{Type: "notice", Text: "Fetched from GitHub: " + strings.Join(moved, "; ") + "."})
@@ -630,7 +637,8 @@ func short(sha string) string {
 // appended to Claude Code's system prompt on every turn, including turns
 // that resume a session, so the instructions always apply. They come from
 // the workspace's saved configuration, not from its section, so editing
-// the section or moving the workspace does not change them.
+// the section or moving the workspace does not change them. Call with s.mu
+// held: the working branch and title can change.
 func workspacePrompt(ws *workspace) string {
 	return gitPrompt(ws) + instructionsPrompt(ws.Instructions)
 }
@@ -676,8 +684,9 @@ Git in this sandbox has no GitHub credentials, on purpose: git push, git fetch, 
 - github_push: push HEAD or a local branch to a branch on GitHub. Only committed work is pushed. This workspace's own branches are %[3]s and %[3]s-<suffix> (for example %[3]s-uat): fast-forward pushes to them happen at once. Pushing to any other branch (one the user or someone else made, such as a pull request's branch), and replacing a branch's history ("force": true, after a rebase or an amend), wait for the user to approve the push in Mosso.
 - github_create_pr: open a pull request from one of those branches into a base branch (or get the one already open).
 - github_list_prs, github_get_pr, github_update_pr (title, description, draft status) and github_checks (CI results) for this workspace's pull requests.
+- name_workspace: set this workspace's title in Mosso's sidebar, and rename the working branch while it has not been pushed.
 How to work with them:
-- Before each of your turns, Mosso fetches origin/%[4]s, origin/%[3]s and every branch you fetched or pushed, so those refs are current. Use them, for example "git rebase origin/%[4]s".
+%[5]s- Before each of your turns, Mosso fetches origin/%[4]s, origin/%[3]s and every branch you fetched or pushed, so those refs are current. Use them, for example "git rebase origin/%[4]s".
 - Push and open or update pull requests when the user's messages or the workspace instructions ask for it. Otherwise commit your work and leave publishing to the user, who can also click Create PR in Mosso (it commits any uncommitted work, pushes HEAD to %[3]s and opens or updates its pull request into %[4]s).
 - Use one head branch per pull request. For a pull request into another base branch, fetch that branch, create a local branch from origin/<that base>, bring the change over (cherry-pick it, or adapt it where the branches differ), check it there as you would the original (build, tests), commit, push it to %[3]s-<suffix> and open the pull request from that branch. Do not assume a change made for one base applies cleanly to another.
 - If a push is refused because the branch on GitHub has commits yours lacks, rebase onto or merge origin/<branch> and push again, or push to a new %[3]s-<suffix> branch.
@@ -688,7 +697,25 @@ How to work with them:
 - Deleting branches and merging or closing pull requests are not available to you. If the task needs them, say so in your reply for the user to do.
 - Give the links of the pull requests you open or update in your reply. If a tool fails, read its message: it says what to do, or what to tell the user.
 - If a rebase or merge stops on conflicts, resolve them and finish it before pushing or ending your turn.`,
-		ws.Repo, ws.Dir, ws.Branch, ws.Base)
+		ws.Repo, ws.Dir, ws.Branch, ws.Base, namingPrompt(ws))
+}
+
+// randomBranch matches the working branch a workspace is created with.
+var randomBranch = regexp.MustCompile(`^` + regexp.QuoteMeta(github.BranchPrefix) + `[0-9a-f]{12}$`)
+
+// namingPrompt asks Claude to name the workspace while it has no title, or
+// still has its random working branch and nothing was pushed, and otherwise
+// says how to rename it, as a line of gitPrompt's list. Call with s.mu
+// held.
+func namingPrompt(ws *workspace) string {
+	canRename := randomBranch.MatchString(ws.Branch) && ws.pushed == "" && len(ws.PullRequests) == 0
+	switch {
+	case canRename:
+		return fmt.Sprintf("- Name this workspace in your first turn, as soon as you understand the task and before you push: call name_workspace with a short title of the work (for Mosso's sidebar) and a meaningful name for the working branch, in place of %[1]s. Follow the branch naming convention of the workspace instructions or the user's messages, if they give one (for example a prefix such as feature/ or fix/, or an issue key); otherwise use %[2]s<short-kebab-case-summary>, such as %[2]sfix-login-redirect. If the name you want is taken, pick another that follows the same convention.\n", ws.Branch, github.BranchPrefix)
+	case ws.Title == "":
+		return "- Give this workspace a short title of the work for Mosso's sidebar: call name_workspace with only title in your first turn. Its working branch was already pushed, so it keeps its name.\n"
+	}
+	return fmt.Sprintf("- This workspace is titled %q in Mosso. If the task changes so that the title no longer fits, or the user asks to rename the workspace or its branch, use name_workspace. A working branch that was already pushed keeps its name: if the user asks to rename it, say that it is on GitHub and that they can rename it there.\n", ws.Title)
 }
 
 // workspaceChat starts a Claude Code turn that continues the workspace's

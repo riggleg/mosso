@@ -335,6 +335,16 @@ func newFakeGitHub(t *testing.T, backend, token string, private bool) *fakeGitHu
 		}
 		f.json(w, 200, map[string]any{"ref": "refs/heads/" + r.PathValue("branch"), "object": map[string]any{"sha": sha, "type": "commit"}})
 	})
+	mux.HandleFunc("GET /repos/octo/widgets/git/matching-refs/heads/{prefix...}", func(w http.ResponseWriter, r *http.Request) {
+		out, _ := gitCmd(f.bare, "", nil, "for-each-ref", "--format=%(refname)", "refs/heads/")
+		refs := []map[string]string{}
+		for _, ref := range strings.Fields(out) {
+			if strings.HasPrefix(ref, "refs/heads/"+r.PathValue("prefix")) {
+				refs = append(refs, map[string]string{"ref": ref})
+			}
+		}
+		f.json(w, 200, refs)
+	})
 	mux.HandleFunc("GET /repos/octo/widgets/commits/{sha}/check-runs", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()

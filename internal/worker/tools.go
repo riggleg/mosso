@@ -20,6 +20,9 @@ const (
 	ToolUpdatePR = "github_update_pr"
 	ToolChecks   = "github_checks"
 	ToolFetch    = "github_fetch"
+	// ToolNameWorkspace titles the workspace in Mosso's sidebar and
+	// renames its working branch.
+	ToolNameWorkspace = "name_workspace"
 )
 
 // Tool describes one tool to MCP clients.
@@ -28,7 +31,8 @@ type Tool struct {
 	Title       string          `json:"title,omitempty"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
-	// Writes says the tool changes something on GitHub.
+	// Writes says the tool changes something (on GitHub, or the
+	// workspace's name), so its outcome is shown in the chat.
 	Writes bool `json:"-"`
 }
 
@@ -147,6 +151,24 @@ var Tools = []Tool{
   "additionalProperties": false
 }`),
 	},
+	{
+		Name:  ToolNameWorkspace,
+		Title: "Name this workspace",
+		Description: "Give this workspace a short title, shown in Mosso's sidebar, and rename its working branch to something meaningful. " +
+			"Call it once you understand the task, before your first push, and again if the task changes enough that the title no longer fits. " +
+			"The branch name follows the naming convention in the workspace instructions or the user's messages if they give one; otherwise use mosso/<short-kebab-case-summary> (for example mosso/fix-login-redirect). " +
+			"The working branch can only be renamed before it, or any <working branch>-<suffix> branch, is pushed to GitHub, and only to a name no branch on GitHub uses (neither the name nor <name>-<suffix>); Mosso also renames the local branch in the checkout if it still has the old name. " +
+			"Give title, branch or both; what is not given stays as it is.",
+		InputSchema: json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "title": {"type": "string", "maxLength": 80, "description": "Short title of the work, for the sidebar, for example \"Fix the login redirect loop\"."},
+    "branch": {"type": "string", "description": "New name of the working branch."}
+  },
+  "additionalProperties": false
+}`),
+		Writes: true,
+	},
 }
 
 // FindTool returns the tool called name.
@@ -190,5 +212,9 @@ type (
 	}
 	FetchArgs struct {
 		Branch string `json:"branch"`
+	}
+	NameWorkspaceArgs struct {
+		Title  *string `json:"title"`
+		Branch string  `json:"branch"`
 	}
 )

@@ -36,11 +36,16 @@ const publishTimeout = 5 * time.Minute
 // persistent sandbox. Its name is the sandbox's name. It outlives the
 // sandbox: once terminated, it is kept with its conversation as history.
 type workspace struct {
-	Name    string         `json:"name"`
-	Repo    string         `json:"repo"`
-	Base    string         `json:"base"`
-	BaseSHA string         `json:"base_sha"`
-	Branch  string         `json:"branch"`
+	Name    string `json:"name"`
+	Repo    string `json:"repo"`
+	Base    string `json:"base"`
+	BaseSHA string `json:"base_sha"`
+	// Branch is the working branch: mosso/<random> at first, until the
+	// agent renames it (see toolNameWorkspace). Guarded by Server.mu.
+	Branch string `json:"branch"`
+	// Title is a short description of the work, shown in the sidebar;
+	// the agent sets it. Empty until then. Guarded by Server.mu.
+	Title   string         `json:"title,omitempty"`
 	Dir     string         `json:"dir"`
 	Sandbox vercel.Sandbox `json:"sandbox"`
 	// Model is the Claude model every turn runs with, chosen when the

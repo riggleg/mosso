@@ -66,6 +66,13 @@ frontend build step, Node.js dependency or separate frontend server.
    **Archive** to move it to the collapsed **Archived** section, and
    **Unarchive** to bring it back. See [history.md](history.md).
 
+Each workspace in the sidebar shows the **title** Claude gave it (with the
+repository and branch below), or the repository and `base → branch` until
+it has one; Claude names the workspace and its branch early in its first
+turn, following any branch naming convention in the agent instructions
+(see [agent-github.md](agent-github.md#naming-the-workspace)). The title
+also leads the workspace's header.
+
 The sidebar groups running workspaces by **section**, collapsible, with
 *Unsectioned* for the rest; **+ New section** adds one and **⋯** on a
 section edits, renames, duplicates or deletes it. The menu in a
