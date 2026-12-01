@@ -571,10 +571,17 @@ func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed
 		return nil, fmt.Errorf("push: %w: %s is at %s, and this sandbox %s, so a forced push could discard commits you have not looked at. Nothing was pushed. Mosso has now fetched it as origin/%s: look at what changed, redo your work on top of it (rebase again if that is the task), then push again",
 			ErrUnseenCommits, opts.Branch, short(remote), was, opts.Branch)
 	}
+	// The user decides on these counts, so a count that cannot be made is
+	// a failure, never a zero: "0 commits discarded" must be true.
 	if remote != "" {
-		req.Adds, req.Discards = m.count(ctx, head, remote), m.count(ctx, remote, head)
+		if req.Adds, err = countCommits(m, ctx, head, remote); err == nil {
+			req.Discards, err = countCommits(m, ctx, remote, head)
+		}
 	} else {
-		req.Adds = m.count(ctx, head, have...)
+		req.Adds, err = countCommits(m, ctx, head, have...)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("push: Mosso could not count the commits this push would add to and remove from %s, so it cannot describe the push for approval and nothing was pushed: %w", opts.Branch, err)
 	}
 	secrets := append([]string{tok.Reveal()}, opts.Secrets...)
 	if err := m.checkSecrets(ctx, head, have, secrets); err != nil {
@@ -603,19 +610,25 @@ func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed
 	return out, nil
 }
 
+// countCommits is (*Mirror).count; tests replace it to make counting fail.
+var countCommits = (*Mirror).count
+
 // count returns how many commits are reachable from commit and from none of
-// not, or 0 if that cannot be told.
-func (m *Mirror) count(ctx context.Context, commit string, not ...string) int {
+// not. It fails rather than guess when Git cannot tell.
+func (m *Mirror) count(ctx context.Context, commit string, not ...string) (int, error) {
 	args := []string{"rev-list", "--count", commit}
 	for _, n := range not {
 		args = append(args, "^"+n)
 	}
 	out, err := m.git(ctx, nil, "", args...)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("count commits: %w", err)
 	}
-	n, _ := strconv.Atoi(out)
-	return n
+	n, err := strconv.Atoi(out)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("count commits: unexpected answer %q from git rev-list", out)
+	}
+	return n, nil
 }
 
 func short(sha string) string {

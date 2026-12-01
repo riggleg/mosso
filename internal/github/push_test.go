@@ -382,6 +382,66 @@ func TestPushWithApproval(t *testing.T) {
 	}
 }
 
+// TestCommitCountFailuresAreNotZero: the approval card shows how many
+// commits a push removes from the branch. When Git cannot count them, that
+// must be an error, not "0", which would say nothing is lost.
+func TestCommitCountFailuresAreNotZero(t *testing.T) {
+	e := newWorkspace(t, false)
+	ctx := context.Background()
+	tok := Token(testGitHubToken)
+	feature := e.addRemoteBranch(t, "feature", "feature.txt", "theirs\n")
+	if _, err := e.mirror.Fetch(ctx, tok, "feature"); err != nil {
+		t.Fatal(err)
+	}
+	main := e.remote(t, "rev-parse", "refs/heads/main")
+
+	// What it counts when Git answers.
+	if n, err := e.mirror.count(ctx, feature, main); err != nil || n != 1 {
+		t.Fatalf("count = %d, %v, want 1", n, err)
+	}
+	if n, err := e.mirror.count(ctx, main, feature); err != nil || n != 0 {
+		t.Fatalf("count = %d, %v, want a real 0", n, err)
+	}
+	// A commit Git does not have, and a Git that cannot run.
+	missing := strings.Repeat("d", 40)
+	if n, err := e.mirror.count(ctx, feature, missing); err == nil {
+		t.Fatalf("count against a missing commit = %d, want an error", n)
+	}
+	if n, err := e.mirror.count(ctx, missing, main); err == nil {
+		t.Fatalf("count of a missing commit = %d, want an error", n)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if n, err := e.mirror.count(cancelled, feature, main); err == nil {
+		t.Fatalf("count with Git unable to run = %d, want an error", n)
+	}
+
+	// In a push: Git on the server stops working between receiving the
+	// commit and counting (its objects are gone). The user is not asked
+	// to approve a push described with zeros, and nothing is pushed.
+	e.git(t, "checkout", "--quiet", "-b", "work", "origin/feature")
+	e.git(t, "commit", "--quiet", "--amend", "-m", "feature, rewritten")
+	realCount := countCommits
+	t.Cleanup(func() { countCommits = realCount })
+	countCommits = func(m *Mirror, ctx context.Context, commit string, not ...string) (int, error) {
+		return realCount(m, ctx, strings.Repeat("d", 40), not...)
+	}
+	_, err := e.mirror.Push(ctx, tok, PushOptions{Branch: "feature", Source: "work", Force: true})
+	var need *ErrApprovalRequired
+	if err == nil || errors.As(err, &need) || !strings.Contains(err.Error(), "could not count the commits") {
+		t.Fatalf("err = %v, want a count failure and no approval request", err)
+	}
+	if got := e.remote(t, "rev-parse", "refs/heads/feature"); got != feature {
+		t.Fatal("feature was pushed")
+	}
+	// With counting restored, the same push asks, with true counts.
+	countCommits = realCount
+	_, err = e.mirror.Push(ctx, tok, PushOptions{Branch: "feature", Source: "work", Force: true})
+	if !errors.As(err, &need) || need.Request.Discards != 1 || need.Request.Adds != 1 {
+		t.Fatalf("err = %v, want a request for approval with 1 discarded and 1 added", err)
+	}
+}
+
 func TestFetchMissingBranchIsNotTracked(t *testing.T) {
 	e := newWorkspace(t, false)
 	heads, err := e.mirror.Fetch(context.Background(), Token(testGitHubToken), "nope")

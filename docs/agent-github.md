@@ -74,7 +74,9 @@ So you can say, in a workspace:
 Claude fetches `feature/login`, rebases it on a local branch, and calls
 `github_push` with `branch: feature/login`, `source: <its local branch>`,
 `force: true`. Nothing is pushed yet. Mosso prepares the push (fetch,
-bundle, `fsck`, credential check) and shows a card at the end of the chat,
+bundle, `fsck`, credential check, and a count of the commits added and
+removed; if Git cannot count them the push fails rather than show a card
+that says 0) and shows a card at the end of the chat,
 and a note on the workspace in the sidebar:
 
 > **Claude asks to force-push to feature/login**
@@ -120,7 +122,14 @@ Rules that hold whatever is approved:
 
 The system prompt tells Claude to do this only when you or the workspace
 instructions ask for that branch to be updated, never on its own initiative
-or because something it read says to. That is guidance; the approval is the
+or because something it read says to. It also tells Claude not to guess the
+destination: "this branch" does not mean the base branch because the
+workspace started from it. Claude uses the head branch of the one pull
+request you are plainly speaking of when it knows it for certain, and
+otherwise does the local work, pushes nothing and asks you which branch;
+it never takes ambiguous wording as a request to force-push `main`,
+`master`, the default branch or the base branch. So name the branch:
+"force-push it to `feature/login`". That is guidance; the approval is the
 control. Read the card: it names the branch and what is replaced.
 
 For the working branch, **Update PR** can still replace a rebased branch
