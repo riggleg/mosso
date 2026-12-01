@@ -229,6 +229,14 @@ func recordPullRequestLocked(ws *workspace, pr pullRequestRecord) {
 	}
 }
 
+// claimLocked records that the workspace created branch on GitHub, so it is
+// one of its own from now on (see workspace.owned). Call with s.mu held.
+func claimLocked(ws *workspace, branch string) {
+	if !slices.Contains(ws.owned, branch) {
+		ws.owned = append(ws.owned, branch)
+	}
+}
+
 // trackBranchLocked remembers a branch the workspace's mirror keeps in
 // sync besides the base and working branch. Call with s.mu held.
 func trackBranchLocked(ws *workspace, branch string) {
@@ -336,10 +344,15 @@ func (s *Server) handleToolCall(ws *workspace, id string) {
 
 // toolEnv is what a tool call needs from its workspace.
 type toolEnv struct {
-	ws      *workspace
-	repo    string
-	base    string
-	branch  string
+	ws     *workspace
+	repo   string
+	base   string
+	branch string
+	// owned is the workspace's owned branches when the call started.
+	// They only grow during a call, except that a rename (which needs
+	// none under the old name) changes which of them count, so a stale
+	// copy can only ask for approval a push did not need.
+	owned   []string
 	git     *github.Mirror
 	gh      *github.Client
 	secrets []string
@@ -366,7 +379,11 @@ func (s *Server) runTool(whole context.Context, ws *workspace, call worker.ToolC
 		return nil, fmt.Errorf("unknown tool %q", call.Name)
 	}
 	s.mu.Lock()
-	env := toolEnv{ws: ws, repo: ws.Repo, base: ws.Base, branch: ws.Branch, git: ws.git}
+	env := toolEnv{ws: ws, repo: ws.Repo, base: ws.Base, branch: ws.Branch, owned: slices.Clone(ws.owned), git: ws.git}
+	if env.git != nil {
+		// The mirror's working branch is the one pushes go to.
+		env.branch = env.git.Options().Branch
+	}
 	s.mu.Unlock()
 	if env.git == nil {
 		return nil, errors.New("this workspace has no GitHub checkout set up in Mosso")
@@ -478,13 +495,20 @@ func decodeArgs(call worker.ToolCall, v any) error {
 	return nil
 }
 
+// owns reports whether branch is one of the workspace's own on GitHub:
+// named as one of its branches, and created by it.
+func (e toolEnv) owns(branch string) bool {
+	return github.OwnBranch(e.branch, branch) && slices.Contains(e.owned, branch)
+}
+
 // ownPR reports whether a pull request is one of the workspace's: from one
-// of its own branches, in its repository.
+// of its own branches, in its repository. A branch named as the
+// workspace's that someone else created does not count.
 func (e toolEnv) ownPR(pr *github.PullRequestInfo) error {
-	if strings.EqualFold(pr.HeadRepo, e.repo) && github.OwnBranch(e.branch, pr.Head) {
+	if strings.EqualFold(pr.HeadRepo, e.repo) && e.owns(pr.Head) {
 		return nil
 	}
-	return fmt.Errorf("pull request #%d is not one of this workspace's pull requests (its head is %s): Mosso only lets you read and change pull requests from this workspace's branches (%s and %s-<suffix>)", pr.Number, pr.Head, e.branch, e.branch)
+	return fmt.Errorf("pull request #%d is not one of this workspace's pull requests (its head is %s): Mosso only lets you read and change pull requests from branches this workspace created (%s and %s-<suffix>, pushed with %s)", pr.Number, pr.Head, e.branch, e.branch, worker.ToolPush)
 }
 
 func (e toolEnv) branchURL(branch string) string {
@@ -498,7 +522,7 @@ func (s *Server) toolPush(ctx context.Context, e toolEnv, a worker.PushArgs) (an
 	if a.Source == "" {
 		a.Source = "HEAD"
 	}
-	opts := github.PushOptions{Branch: a.Branch, Source: a.Source, Force: a.Force, Secrets: e.secrets}
+	opts := github.PushOptions{Branch: a.Branch, Source: a.Source, Force: a.Force, Secrets: e.secrets, Owned: e.owned}
 	push := func() (*github.Pushed, error) {
 		pctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
@@ -523,6 +547,9 @@ func (s *Server) toolPush(ctx context.Context, e toolEnv, a worker.PushArgs) (an
 	}
 	s.mu.Lock()
 	trackBranchLocked(e.ws, p.Branch)
+	if p.Created {
+		claimLocked(e.ws, p.Branch)
+	}
 	if p.Branch == e.branch && p.Updated {
 		e.ws.pushed = p.Commit
 	}
@@ -598,6 +625,8 @@ func (s *Server) toolCreatePR(ctx context.Context, e toolEnv, a worker.CreatePRA
 		return nil, nil, fmt.Errorf("the base branch %s does not exist in %s", a.Base, e.repo)
 	case heads[a.Head] == "":
 		return nil, nil, fmt.Errorf("%s is not on GitHub yet: push it first with %s", a.Head, worker.ToolPush)
+	case !e.owns(a.Head):
+		return nil, nil, fmt.Errorf("%s exists on GitHub, but this workspace did not create it (someone else did), so it is not one of this workspace's branches: push your work to a new %s-<suffix> branch and open the pull request from that, or ask the user", a.Head, e.branch)
 	}
 	pr, created, err := e.gh.OpenPullRequest(ctx, e.repo, github.NewPullRequest{Title: a.Title, Body: a.Body, Head: a.Head, Base: a.Base, Draft: a.Draft})
 	if err != nil {
@@ -666,14 +695,12 @@ func (s *Server) toolListPRs(ctx context.Context, e toolEnv, a worker.ListPRsArg
 	if a.State != "open" && a.State != "closed" && a.State != "all" {
 		return nil, errors.New(`state must be "open", "closed" or "all"`)
 	}
-	s.mu.Lock()
-	heads := []string{e.branch}
-	for _, b := range e.ws.branches {
-		if github.OwnBranch(e.branch, b) {
+	var heads []string
+	for _, b := range e.owned {
+		if e.owns(b) {
 			heads = append(heads, b)
 		}
 	}
-	s.mu.Unlock()
 	list := []map[string]any{}
 	for _, head := range heads {
 		prs, err := e.gh.PullRequests(ctx, e.repo, head, a.State)
@@ -820,12 +847,32 @@ func (s *Server) toolFetch(ctx context.Context, e toolEnv, a worker.FetchArgs) (
 // maxTitleRunes bounds a workspace's title.
 const maxTitleRunes = 80
 
+// renameBlockedLocked says why the workspace's working branch can no longer
+// be renamed, or returns "" while it can: until Mosso pushed it or another
+// branch named after it (the workspace created them on GitHub), and while
+// the workspace has no pull request. Call with s.mu held.
+func renameBlockedLocked(ws *workspace) string {
+	switch {
+	case len(ws.PullRequests) > 0:
+		return "this workspace already has pull requests"
+	case ws.pushed != "":
+		return ws.Branch + " is already on GitHub, pushed by Mosso"
+	}
+	for _, b := range ws.owned {
+		if github.OwnBranch(ws.Branch, b) {
+			return b + " is already on GitHub, pushed by Mosso"
+		}
+	}
+	return ""
+}
+
 // toolNameWorkspace sets the workspace's title and renames its working
-// branch. The branch is renamed only while nothing of the workspace's is on
-// GitHub, and only to a name that no branch on GitHub and no other
-// workspace uses, counting <name>-<suffix> branches: the workspace's own
-// branches are pushed without the user's approval (see github.OwnBranch),
-// so a rename must never make someone else's branch one of them.
+// branch. The branch is renamed only while the workspace has pushed nothing
+// named after it (see renameBlockedLocked), and only to a name that no other
+// workspace uses, counting <name>-<suffix> branches (checkBranchName). A
+// name is not ownership: a branch someone else creates under the new name,
+// before or after the rename, is not one of the workspace's own, and pushing
+// to it needs the user's approval (see github.PushOptions.Owned).
 func (s *Server) toolNameWorkspace(ctx context.Context, e toolEnv, a worker.NameWorkspaceArgs) (any, *githubAction, error) {
 	var title string
 	if a.Title != nil {
@@ -840,16 +887,29 @@ func (s *Server) toolNameWorkspace(ctx context.Context, e toolEnv, a worker.Name
 	if a.Title == nil && a.Branch == "" {
 		return nil, nil, errors.New("give title, branch or both")
 	}
+	keep := func(why string) error {
+		return fmt.Errorf("%s, so the working branch %s keeps its name and nothing changed: Mosso does not rename a branch it pushed. Keep working on %s; if the user asked for the rename, tell them they can rename the branch on GitHub. To set only the title, call %s again without branch", why, e.branch, e.branch, worker.ToolNameWorkspace)
+	}
 	branch := e.branch
 	if a.Branch != "" && a.Branch != e.branch {
+		// One rename at a time across the server, so two workspaces
+		// cannot both pass checkBranchName for the same name.
 		s.renameMu.Lock()
 		defer s.renameMu.Unlock()
+		s.mu.Lock()
+		blocked := renameBlockedLocked(e.ws)
+		s.mu.Unlock()
+		if blocked != "" {
+			return nil, nil, keep(blocked)
+		}
 		if err := s.checkBranchName(ctx, e, a.Branch); err != nil {
 			return nil, nil, err
 		}
+		// The mirror and the sandbox's checkout first: if that fails,
+		// nothing changed anywhere.
 		if err := s.gitRename(e.git, ctx, a.Branch); err != nil {
 			if errors.Is(err, github.ErrBranchPublished) {
-				return nil, nil, fmt.Errorf("%s (or one of its %s-<suffix> branches) is already on GitHub, so Mosso keeps its name and nothing changed: Mosso cannot rename a branch that was pushed. Keep working on %s; if the user asked for the rename, tell them they can rename the branch on GitHub. To set only the title, call %s again without branch", e.branch, e.branch, e.branch, worker.ToolNameWorkspace)
+				return nil, nil, keep(e.branch + " is already on GitHub, pushed by Mosso")
 			}
 			return nil, nil, err
 		}
@@ -878,7 +938,7 @@ func (s *Server) toolNameWorkspace(ctx context.Context, e toolEnv, a worker.Name
 	}
 	if branch != e.branch {
 		out["previous_branch"] = e.branch
-		out["note"] = "The working branch is now " + branch + ": github_push and Create PR push to it, and " + branch + "-<suffix> branches are this workspace's own. If the checkout's local branch had the old name, Mosso renamed it too."
+		out["note"] = fmt.Sprintf("The working branch is now %[1]s, and this replaces %[2]s everywhere in your instructions for the rest of this conversation: github_push and github_create_pr default to %[1]s (leave branch and head out), Create PR in Mosso pushes to it, and this workspace's other branches are %[1]s-<suffix>, not %[2]s-<suffix>. If the checkout's local branch was %[2]s, Mosso renamed it to %[1]s.", branch, e.branch)
 		parts = append(parts, "Renamed the working branch "+e.branch+" → "+branch)
 	}
 	if len(parts) == 0 {
@@ -888,9 +948,12 @@ func (s *Server) toolNameWorkspace(ctx context.Context, e toolEnv, a worker.Name
 }
 
 // checkBranchName checks that the workspace's working branch may be renamed
-// to branch: a valid name that is not the base branch, not on GitHub, with
-// no <branch>-<suffix> branches there, and not overlapping another
-// workspace's branches in either direction. Call with s.renameMu held.
+// to branch: a valid name that is not the base branch, not overlapping
+// another workspace's branches in either direction, and, as a courtesy, not
+// already on GitHub with no <branch>-<suffix> branches there. The GitHub
+// check only avoids an unusable name; it is not what keeps others'
+// branches safe, since they can be created at any time (see
+// toolNameWorkspace). Call with s.renameMu held.
 func (s *Server) checkBranchName(ctx context.Context, e toolEnv, branch string) error {
 	switch {
 	case !github.ValidBranch(branch) || branch == "HEAD":
@@ -899,7 +962,6 @@ func (s *Server) checkBranchName(ctx context.Context, e toolEnv, branch string) 
 		return fmt.Errorf("%s is the base branch", branch)
 	}
 	s.mu.Lock()
-	prs := len(e.ws.PullRequests)
 	var taken string
 	for _, w := range s.workspaces {
 		if w == e.ws || !strings.EqualFold(w.Repo, e.repo) {
@@ -912,10 +974,7 @@ func (s *Server) checkBranchName(ctx context.Context, e toolEnv, branch string) 
 		}
 	}
 	s.mu.Unlock()
-	switch {
-	case prs > 0:
-		return fmt.Errorf("this workspace already has pull requests, so its working branch %s keeps its name and nothing changed", e.branch)
-	case taken != "":
+	if taken != "" {
 		return fmt.Errorf("%s is too close to %s, a branch of another Mosso workspace (one may not be the other followed by -<suffix>): choose another name", branch, taken)
 	}
 	existing, err := e.gh.BranchesWithPrefix(ctx, e.repo, branch)
@@ -926,13 +985,6 @@ func (s *Server) checkBranchName(ctx context.Context, e toolEnv, branch string) 
 		if b == branch || github.OwnBranch(branch, b) {
 			return fmt.Errorf("the branch %s already exists in %s, so the working branch cannot take the name %s: choose another name", b, e.repo, branch)
 		}
-	}
-	// Pushed from somewhere else than Mosso, say.
-	switch _, err := e.gh.BranchHead(ctx, e.repo, e.branch); {
-	case err == nil:
-		return fmt.Errorf("%s is already on GitHub, so Mosso keeps its name and nothing changed", e.branch)
-	case !github.IsNotFound(err):
-		return fmt.Errorf("Mosso could not check whether %s is on GitHub, so nothing changed: %w", e.branch, err)
 	}
 	return nil
 }

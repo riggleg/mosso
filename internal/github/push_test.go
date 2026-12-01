@@ -51,7 +51,7 @@ func (e *workspaceEnv) addRemoteBranch(t *testing.T, branch, file, content strin
 
 func (e *workspaceEnv) push(t *testing.T, branch, source string, secrets ...string) (*Pushed, error) {
 	t.Helper()
-	return e.mirror.Push(context.Background(), Token(testGitHubToken), PushOptions{Branch: branch, Source: source, Secrets: secrets})
+	return e.pushWith(e.mirror, context.Background(), Token(testGitHubToken), PushOptions{Branch: branch, Source: source, Secrets: secrets})
 }
 
 // TestPushToTwoBaseBranches is the agent's workflow for pull requests into
@@ -226,7 +226,7 @@ func TestPushRefusesOtherBranchesAndForce(t *testing.T) {
 		t.Fatal("the branch was rewritten")
 	}
 	// Publishing, which the user does, still may replace it.
-	pub, err := e.mirror.Publish(ctx, e.gh.client(), PublishOptions{Title: "Rebased"})
+	pub, err := e.publishWith(e.mirror, ctx, e.gh.client(), PublishOptions{Title: "Rebased"})
 	if err != nil || !pub.Forced {
 		t.Fatalf("publish: %+v %v", pub, err)
 	}
@@ -277,7 +277,7 @@ func TestPushWithApproval(t *testing.T) {
 	remoteHead := func() string { return e.remote(t, "rev-parse", "refs/heads/feature") }
 	push := func(opts PushOptions) (*Pushed, error) {
 		opts.Branch, opts.Source = "feature", "work"
-		return e.mirror.Push(ctx, tok, opts)
+		return e.pushWith(e.mirror, ctx, tok, opts)
 	}
 
 	if _, err := e.mirror.Fetch(ctx, tok, "feature"); err != nil {
@@ -373,11 +373,11 @@ func TestPushWithApproval(t *testing.T) {
 	}
 	e.git(t, "commit", "--quiet", "--amend", "-m", "Mine, amended")
 	own := PushOptions{Branch: e.opts.Branch, Force: true}
-	if _, err := e.mirror.Push(ctx, tok, own); !errors.As(err, &need) || !need.Request.Own || !need.Request.Forced || need.Request.Previous != first.Commit {
+	if _, err := e.pushWith(e.mirror, ctx, tok, own); !errors.As(err, &need) || !need.Request.Own || !need.Request.Forced || need.Request.Previous != first.Commit {
 		t.Fatalf("err = %v, want a request for approval", err)
 	}
 	own.Approved = &need.Request
-	if p, err := e.mirror.Push(ctx, tok, own); err != nil || !p.Forced || e.mirror.Pushed() != p.Commit {
+	if p, err := e.pushWith(e.mirror, ctx, tok, own); err != nil || !p.Forced || e.mirror.Pushed() != p.Commit {
 		t.Fatalf("approved rewrite of the working branch: %+v %v", p, err)
 	}
 }
@@ -426,7 +426,7 @@ func TestCommitCountFailuresAreNotZero(t *testing.T) {
 	countCommits = func(m *Mirror, ctx context.Context, commit string, not ...string) (int, error) {
 		return realCount(m, ctx, strings.Repeat("d", 40), not...)
 	}
-	_, err := e.mirror.Push(ctx, tok, PushOptions{Branch: "feature", Source: "work", Force: true})
+	_, err := e.pushWith(e.mirror, ctx, tok, PushOptions{Branch: "feature", Source: "work", Force: true})
 	var need *ErrApprovalRequired
 	if err == nil || errors.As(err, &need) || !strings.Contains(err.Error(), "could not count the commits") {
 		t.Fatalf("err = %v, want a count failure and no approval request", err)
@@ -436,7 +436,7 @@ func TestCommitCountFailuresAreNotZero(t *testing.T) {
 	}
 	// With counting restored, the same push asks, with true counts.
 	countCommits = realCount
-	_, err = e.mirror.Push(ctx, tok, PushOptions{Branch: "feature", Source: "work", Force: true})
+	_, err = e.pushWith(e.mirror, ctx, tok, PushOptions{Branch: "feature", Source: "work", Force: true})
 	if !errors.As(err, &need) || need.Request.Discards != 1 || need.Request.Adds != 1 {
 		t.Fatalf("err = %v, want a request for approval with 1 discarded and 1 added", err)
 	}
@@ -590,10 +590,10 @@ func TestPushAfterRestoreKeepsTheWorkingBranchSafe(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = restored.Close() })
 	e.git(t, "commit", "--quiet", "--amend", "-m", "Mine, amended")
-	if _, err := restored.Push(context.Background(), Token(testGitHubToken), PushOptions{Branch: e.opts.Branch}); !errors.Is(err, ErrNotFastForward) {
+	if _, err := e.pushWith(restored, context.Background(), Token(testGitHubToken), PushOptions{Branch: e.opts.Branch}); !errors.Is(err, ErrNotFastForward) {
 		t.Fatalf("err = %v, want ErrNotFastForward", err)
 	}
-	pub, err := restored.Publish(context.Background(), e.gh.client(), PublishOptions{Title: "Amended"})
+	pub, err := e.publishWith(restored, context.Background(), e.gh.client(), PublishOptions{Title: "Amended"})
 	if err != nil || !pub.Forced {
 		t.Fatalf("publish: %+v %v", pub, err)
 	}

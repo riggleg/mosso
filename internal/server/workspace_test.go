@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -185,8 +186,8 @@ func (f *fakeGitHubAPI) push(m *github.Mirror, _ context.Context, tok github.Tok
 	case f.pushErr != nil:
 		return nil, f.pushErr
 	}
-	own := github.OwnBranch(m.Options().Branch, opts.Branch)
-	if !own && (!github.ValidBranch(opts.Branch) || strings.HasPrefix(opts.Branch, github.BranchPrefix)) {
+	named := github.OwnBranch(m.Options().Branch, opts.Branch)
+	if !named && (!github.ValidBranch(opts.Branch) || strings.HasPrefix(opts.Branch, github.BranchPrefix)) {
 		return nil, errors.New("push: not one of this workspace's own branches")
 	}
 	sha := testCommitSHA
@@ -197,7 +198,10 @@ func (f *fakeGitHubAPI) push(m *github.Mirror, _ context.Context, tok github.Tok
 		f.remote = map[string]string{}
 	}
 	prev := f.remote[opts.Branch]
-	req := github.PushRequest{Branch: opts.Branch, Commit: sha, Previous: prev, Own: own, Forced: prev != "" && prev != sha && f.rewritten[opts.Branch]}
+	// Like Mirror.Push: a name is the workspace's own only while the
+	// branch is new or the workspace created it.
+	own := named && (prev == "" || slices.Contains(opts.Owned, opts.Branch))
+	req := github.PushRequest{Branch: opts.Branch, Commit: sha, Previous: prev, Own: own, Unclaimed: named && !own, Forced: prev != "" && prev != sha && f.rewritten[opts.Branch]}
 	if req.Forced {
 		req.Discards, req.Adds = 2, 2
 	}
@@ -210,7 +214,7 @@ func (f *fakeGitHubAPI) push(m *github.Mirror, _ context.Context, tok github.Tok
 		return nil, errors.New("push: changed after the user was asked")
 	}
 	f.remote[opts.Branch] = sha
-	return &github.Pushed{Branch: opts.Branch, Commit: sha, Previous: prev, Updated: prev != sha, Forced: req.Forced}, nil
+	return &github.Pushed{Branch: opts.Branch, Commit: sha, Previous: prev, Updated: prev != sha, Forced: req.Forced, Created: prev == "" && sha != ""}, nil
 }
 
 // fetch fakes Mirror.Fetch over the fake's branches.
@@ -305,8 +309,13 @@ func (f *fakeGitHubAPI) publish(m *github.Mirror, _ context.Context, gh *github.
 	if f.remote == nil {
 		f.remote = map[string]string{}
 	}
+	// Like Mirror.Publish: never to a working branch someone else made.
+	if f.remote[branch] != "" && !slices.Contains(opts.Owned, branch) {
+		return nil, github.ErrBranchNotOwned
+	}
+	created := f.remote[branch] == ""
 	f.remote[branch] = testCommitSHA
-	out := &github.Published{Branch: branch, Commit: testCommitSHA}
+	out := &github.Published{Branch: branch, Commit: testCommitSHA, BranchCreated: created}
 	for _, p := range f.pulls {
 		if p["head"] == branch && p["base"] == "main" && p["state"] == "open" {
 			out.PullRequest = github.PullRequest{Number: p["number"].(int), URL: p["html_url"].(string)}

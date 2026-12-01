@@ -191,12 +191,15 @@ has conflicts):
 
 Safety rules for pushes:
 
-- Publishing only ever pushes `HEAD` to the workspace's own `mosso/*`
-  branch. Claude's `github_push` fast-forwards the workspace's own
-  branches (`mosso/<id>` and `mosso/<id>-<suffix>`). It pushes to any other
-  branch, or replaces a branch's history, only after you approve that exact
-  push in the chat
-  ([agent-github.md](agent-github.md#pushes-that-need-your-approval)).
+- Publishing only ever pushes `HEAD` to the workspace's working branch
+  (`mosso/<id>`, or the name Claude gave it), and only if that branch does
+  not exist on GitHub yet or the workspace created it. Claude's
+  `github_push` creates the workspace's branches (the working branch and
+  `<working branch>-<suffix>`) and fast-forwards the ones it created. It
+  pushes to any other branch, including one someone else created under the
+  workspace's names, or replaces a branch's history, only after you approve
+  that exact push in the chat
+  ([agent-github.md](agent-github.md#branches)).
   Mosso never merges into any branch.
 - A fast-forward is a normal push.
 - A rewritten branch (rebase, amend, reset) is pushed only if the branch on
@@ -308,7 +311,8 @@ of uncompressed new content checked for credentials, and 64 MiB per sync.
 | *Resource protected by organization SAML enforcement* | Authorize the classic token for the organization: *Configure SSO → Authorize* next to it on GitHub. |
 | *repository … was not found, or the GitHub token cannot access it* | Wrong `owner/repo`, or the token does not include the repository (GitHub answers 404 for private repositories a token cannot see), for example because it belongs to another owner than a fine-grained token's. |
 | *GitHub refused the push because it changes files in .github/workflows* | Expected without the Workflows permission. Ask Claude to drop those changes, or push them yourself. |
-| *the working branch on GitHub has commits that are not in the workspace* | Someone pushed to the `mosso/*` branch. Mosso fetched it as `origin/<branch>`; ask Claude to rebase onto or merge it, then publish again. |
+| *the working branch exists on GitHub, but this workspace did not create it* | Someone else created a branch with the working branch's name (for example after Claude renamed it). Ask Claude to rename the working branch to a free name, or to push to that branch with your approval. |
+| *the working branch on GitHub has commits that are not in the workspace* | Someone pushed to the working branch. Mosso fetched it as `origin/<branch>`; ask Claude to rebase onto or merge it, then publish again. |
 | *the branch changed on GitHub while Mosso was pushing; try again* | Another push won the race; publish (or push) again. |
 | *the push is not a fast-forward …* | Claude's push would replace commits on GitHub. Claude should rebase onto or merge `origin/<branch>`; if replacing them is what you want, ask Claude to force-push the branch and approve the push in the chat. For the working branch you can also click **Update PR**, which may replace a branch Mosso pushed. |
 | *the branch on GitHub changed since the sandbox last saw it* | Someone pushed to the branch after Claude fetched it, so a forced push would discard their commits. Mosso fetched them; Claude should redo its work on top and push again. |
@@ -410,7 +414,7 @@ for the tools, how a call reaches the Mosso server, and the security model.
   processes, hooks and repository code in the sandbox never see the GitHub
   token, and cannot push, open pull requests or reach other repositories by
   themselves. Only Mosso pushes: when you publish, or when Claude asks with
-  its GitHub tools, and only to the workspace's own `mosso/*` branches (see
+  its GitHub tools, and only to branches the workspace created (see
   [agent-github.md](agent-github.md#security)).
 - **Public repositories are cloned anonymously**, so the token never enters
   their sandbox.

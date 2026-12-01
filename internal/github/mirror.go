@@ -112,13 +112,15 @@ type Heads struct {
 // of the workspace's head branches.
 var ownSuffix = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,49}$`)
 
-// OwnBranch reports whether branch belongs to the workspace whose working
-// branch is working: it is the working branch itself, or the working branch
-// followed by "-" and a short suffix (letters, digits, ".", "_", "-"), such
-// as "mosso/0a1b2c3d4e5f-uat". These are the only branches Mosso pushes for
-// the workspace without asking the user. New working branches are random,
-// so one workspace's branches never match another's; a workspace renamed
-// with Rename is checked by the caller against the others first.
+// OwnBranch reports whether branch is named as one of the branches of the
+// workspace whose working branch is working: the working branch itself, or
+// the working branch followed by "-" and a short suffix (letters, digits,
+// ".", "_", "-"), such as "mosso/0a1b2c3d4e5f-uat". A name is not
+// ownership: Mosso pushes to such a branch without asking the user only
+// while it does not exist on GitHub (the push creates it, atomically) or
+// when the workspace created it (PushOptions.Owned). New working branches
+// are random, so one workspace's names never match another's; a workspace
+// renamed with Rename is checked by the caller against the others first.
 func OwnBranch(working, branch string) bool {
 	if branch == working {
 		return ValidBranch(branch)
@@ -196,15 +198,25 @@ func (m *Mirror) Options() MirrorOptions {
 }
 
 // ErrBranchPublished means the working branch cannot be renamed any more:
-// it, or another of the workspace's own branches, is already on GitHub.
+// Mosso already pushed it.
 var ErrBranchPublished = errors.New("the working branch has already been pushed to GitHub")
 
+// ErrLocalBranchExists means Rename found both the old and the new name as
+// local branches in the checkout, so it renamed nothing.
+var ErrLocalBranchExists = errors.New("the checkout already has a local branch with the new name")
+
 // renameScript renames the local working branch in the checkout, if it
-// still has the old name and the new one is free, and forgets the old
-// branch's origin ref. Parameters arrive as "$@".
+// still has the old name, and forgets the old branch's origin ref. It never
+// overwrites a local branch: if both names exist it exits 3, changing
+// nothing. If only the new name exists (the agent renamed the branch
+// itself), there is nothing to rename. Parameters arrive as "$@".
 const renameScript = `set -euo pipefail
 old=$1 new=$2
-if git show-ref --verify --quiet "refs/heads/$old" && ! git show-ref --verify --quiet "refs/heads/$new"; then
+if git show-ref --verify --quiet "refs/heads/$old"; then
+  if git show-ref --verify --quiet "refs/heads/$new"; then
+    echo "both $old and $new exist" >&2
+    exit 3
+  fi
   git branch -m "$old" "$new"
 fi
 git update-ref -d "refs/remotes/origin/$old" 2>/dev/null || true
@@ -212,11 +224,14 @@ echo renamed`
 
 // Rename makes branch the working branch instead of the current one, in
 // the Mirror and in the sandbox's checkout (the local branch, if it still
-// has the old name). It only renames a working branch that was never
-// pushed: once it, or one of the workspace's other own branches, is on
-// GitHub, it returns ErrBranchPublished. The caller checks that branch is
-// free on GitHub and does not overlap another workspace's branches (see
-// OwnBranch).
+// has the old name). It only renames a working branch Mosso never pushed
+// (ErrBranchPublished otherwise); the caller also refuses once the
+// workspace created any branch under the old name or has a pull request.
+// If the checkout has local branches with both names, nothing changes
+// (ErrLocalBranchExists). The caller checks that branch is free on GitHub
+// and does not overlap another workspace's branches (see OwnBranch); that
+// check is advice, not protection: a branch someone creates later under
+// the new name is still not the workspace's (see PushOptions.Owned).
 func (m *Mirror) Rename(ctx context.Context, branch string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -228,19 +243,17 @@ func (m *Mirror) Rename(ctx context.Context, branch string) error {
 		return fmt.Errorf("rename: %q is not a branch name Mosso accepts", branch)
 	case branch == m.opts.Base || slices.Contains(m.extra, branch):
 		return fmt.Errorf("rename: %s is already one of the branches this workspace uses", branch)
-	case m.pushed != "" || m.seen[old] != "":
+	case m.pushed != "":
 		return ErrBranchPublished
-	}
-	for _, b := range m.extra {
-		if OwnBranch(old, b) || OwnBranch(branch, b) {
-			return ErrBranchPublished
-		}
 	}
 	res, err := m.vc.Run(ctx, m.sandboxSession(), vercel.Command{
 		Name: "bash", Args: []string{"-c", renameScript, "rename", old, branch}, Cwd: m.opts.Dir,
 	})
 	if err != nil {
 		return fmt.Errorf("rename the branch in the sandbox: %w", err)
+	}
+	if res.ExitCode == 3 {
+		return fmt.Errorf("%w: the checkout has local branches named both %s and %s, so Mosso renamed nothing (it never overwrites a local branch). Look at both with git log; keep the work you need on one of them (for example rename or delete the other with git branch -m or git branch -d, never -D on unmerged work), then call name_workspace again", ErrLocalBranchExists, old, branch)
 	}
 	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "renamed") {
 		return fmt.Errorf("rename the branch in the sandbox: exit code %d: %s", res.ExitCode, tail(res.Stderr))
@@ -329,6 +342,10 @@ func (m *Mirror) headsLocked() Heads {
 // branches' heads; a branch that does not exist on GitHub is "" and is not
 // tracked.
 func (m *Mirror) Fetch(ctx context.Context, tok Token, branches ...string) (map[string]string, error) {
+	// The working branch can change (Rename), so it is read, and the
+	// branches checked against it, with the lock held.
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, b := range branches {
 		switch {
 		case !ValidBranch(b):
@@ -337,8 +354,6 @@ func (m *Mirror) Fetch(ctx context.Context, tok Token, branches ...string) (map[
 			return nil, fmt.Errorf("fetch: %s belongs to another Mosso workspace", b)
 		}
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	names := m.tracked()
 	for _, b := range branches {
 		if !slices.Contains(names, b) {
@@ -379,6 +394,10 @@ type PublishOptions struct {
 	// Secrets must not appear in any published commit. The client's own
 	// token is always checked.
 	Secrets []string
+	// Owned are the branches the workspace created on GitHub (see
+	// PushOptions.Owned). Publish only pushes to a working branch that
+	// does not exist on GitHub yet, or is one of these.
+	Owned []string
 }
 
 // Published is the outcome of a publish.
@@ -392,7 +411,15 @@ type Published struct {
 	// Forced is true when the push replaced the branch's history (after a
 	// rebase), with --force-with-lease.
 	Forced bool `json:"forced,omitempty"`
+	// BranchCreated is true when this call created the working branch on
+	// GitHub, so the workspace owns it from now on.
+	BranchCreated bool `json:"branch_created,omitempty"`
 }
+
+// ErrBranchNotOwned means the working branch exists on GitHub but the
+// workspace did not create it (someone else did, perhaps after a rename),
+// so Publish will not push to it.
+var ErrBranchNotOwned = errors.New("the working branch exists on GitHub, but this workspace did not create it")
 
 // Publish commits any uncommitted work in the sandbox, pushes the sandbox's
 // HEAD to the working branch on GitHub and opens a pull request into the
@@ -430,6 +457,9 @@ func (m *Mirror) Publish(ctx context.Context, gh *Client, opts PublishOptions) (
 	}
 
 	out := &Published{Branch: m.opts.Branch, Commit: head}
+	if branch != "" && !slices.Contains(opts.Owned, m.opts.Branch) {
+		return nil, fmt.Errorf("%w, so Mosso will not push to it or open a pull request from it: ask Claude to rename the working branch (name_workspace) to a name nobody uses, or to push to %s with the user's approval", ErrBranchNotOwned, m.opts.Branch)
+	}
 	if branch == "" {
 		n, err := m.git(ctx, nil, "", "rev-list", "--count", head, "^"+base)
 		if err != nil {
@@ -450,9 +480,12 @@ func (m *Mirror) Publish(ctx context.Context, gh *Client, opts PublishOptions) (
 		if err := m.checkSecrets(ctx, head, have, secrets); err != nil {
 			return nil, err
 		}
+		// With branch "", the lease requires that the branch still does
+		// not exist: GitHub refuses the push if someone created it since.
 		if err := m.push(ctx, tok, m.opts.Branch, head, branch); err != nil {
 			return nil, err
 		}
+		out.BranchCreated = branch == ""
 		m.pushed = head
 		heads[m.opts.Branch] = head
 		_, _ = m.git(ctx, nil, "", "update-ref", "refs/remotes/origin/"+m.opts.Branch, head)
@@ -503,6 +536,14 @@ type PushOptions struct {
 	// Secrets must not appear in any pushed commit. The token is always
 	// checked.
 	Secrets []string
+	// Owned are the branches the workspace created on GitHub: a push
+	// (Pushed.Created) or publish (Published.BranchCreated) of Mosso's
+	// that made a branch which did not exist. A branch named as one of
+	// the workspace's (OwnBranch) that exists on GitHub but is not one of
+	// these was made by someone else, and pushing to it needs approval.
+	// The caller keeps and saves the list; a name, a lease or a fetched
+	// commit never adds to it.
+	Owned []string
 }
 
 // PushRequest describes a push that needs the user's approval: one that
@@ -519,8 +560,12 @@ type PushRequest struct {
 	Forced   bool `json:"forced,omitempty"`
 	Discards int  `json:"discards,omitempty"`
 	Adds     int  `json:"adds,omitempty"`
-	// Own says the branch is one of the workspace's own.
+	// Own says the branch is one of the workspace's own: named as one
+	// (OwnBranch), and new on GitHub or created by the workspace.
 	Own bool `json:"own,omitempty"`
+	// Unclaimed says the branch is named as one of the workspace's but
+	// exists on GitHub and was not created by it.
+	Unclaimed bool `json:"unclaimed,omitempty"`
 }
 
 // ErrApprovalRequired is returned by Push, with nothing pushed, for a push
@@ -541,6 +586,9 @@ type Pushed struct {
 	Previous string `json:"previous,omitempty"`
 	// Updated is false when GitHub already had exactly this commit.
 	Updated bool `json:"updated"`
+	// Created is true when the push created the branch on GitHub; the
+	// lease guaranteed it did not exist, so the workspace owns it.
+	Created bool `json:"created,omitempty"`
 	// Forced is true when the push replaced the branch's history.
 	Forced bool `json:"forced,omitempty"`
 	// Dirty reports uncommitted changes in the sandbox's checkout, which
@@ -580,17 +628,19 @@ func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed
 	if source == "" {
 		source = "HEAD"
 	}
-	own := OwnBranch(m.opts.Branch, opts.Branch)
+	// The working branch can change (Rename), so it is read, and every
+	// decision about the branch made, with the lock held.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	named := OwnBranch(m.opts.Branch, opts.Branch)
 	switch {
 	case !ValidBranch(opts.Branch):
 		return nil, fmt.Errorf("push: %q is not a branch name Mosso accepts", opts.Branch)
-	case !own && strings.HasPrefix(opts.Branch, BranchPrefix):
+	case !named && strings.HasPrefix(opts.Branch, BranchPrefix):
 		return nil, fmt.Errorf("push: %s is not one of this workspace's own branches (%s, or %s-<suffix> with a suffix of letters, digits, '.', '_' or '-'): other %s* branches belong to other Mosso workspaces", opts.Branch, m.opts.Branch, m.opts.Branch, BranchPrefix)
 	case source != "HEAD" && !ValidBranch(source):
 		return nil, fmt.Errorf("push: source must be HEAD or a local branch name, not %q", source)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	names := m.tracked()
 	if !slices.Contains(names, opts.Branch) {
 		if len(m.extra) >= MaxExtraBranches {
@@ -617,7 +667,11 @@ func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed
 		_ = m.track(opts.Branch)
 		return out, nil
 	}
-	req := PushRequest{Branch: opts.Branch, Commit: head, Previous: remote, Own: own}
+	// A branch named as the workspace's is its own only while it does not
+	// exist (the push below creates it, and the lease makes GitHub refuse
+	// if someone created it meanwhile) or if the workspace created it.
+	own := named && (remote == "" || slices.Contains(opts.Owned, opts.Branch))
+	req := PushRequest{Branch: opts.Branch, Commit: head, Previous: remote, Own: own, Unclaimed: named && !own}
 	req.Forced = remote != "" && !m.isAncestor(ctx, remote, head)
 	switch {
 	case req.Forced && !opts.Force:
@@ -659,13 +713,15 @@ func (m *Mirror) Push(ctx context.Context, tok Token, opts PushOptions) (*Pushed
 			return nil, fmt.Errorf("push: %s or the commit to push changed after the user was asked to approve the push, so nothing was pushed: push again, and the user is asked again", opts.Branch)
 		}
 	}
+	// With remote "", the lease requires that the branch still does not
+	// exist.
 	if err := m.push(ctx, tok, opts.Branch, head, remote); err != nil {
 		return nil, err
 	}
 	if opts.Branch == m.opts.Branch {
 		m.pushed = head
 	}
-	out.Updated, out.Forced = true, req.Forced
+	out.Updated, out.Forced, out.Created = true, req.Forced, remote == ""
 	_ = m.track(opts.Branch)
 	heads[opts.Branch] = head
 	_, _ = m.git(ctx, nil, "", "update-ref", "refs/remotes/origin/"+opts.Branch, head)

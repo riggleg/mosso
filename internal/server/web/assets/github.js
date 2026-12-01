@@ -85,7 +85,13 @@ const GitHub = (() => {
     if (!a) return null;
     const sha = (s) => (s || "").slice(0, 12);
     const commits = (n) => (n === 1 ? "1 commit" : `${n} commits`);
-    const whose = a.base ? "this workspace's base branch" : a.own ? "one of this workspace's own branches" : "not one of this workspace's own branches";
+    const whose = a.base
+      ? "this workspace's base branch"
+      : a.own
+        ? "one of this workspace's own branches"
+        : a.unclaimed
+          ? "named like this workspace's branches, but someone else created it on GitHub"
+          : "not one of this workspace's own branches";
     const lines = [`${a.branch} is ${whose}.`];
     if (a.forced) {
       lines.push(

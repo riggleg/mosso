@@ -99,6 +99,8 @@ test("a push waiting for approval says what it would do", () => {
   assert.deepStrictEqual(forward.lines, ["main is this workspace's base branch.", "It moves forward from aaaaaaaaaaaa to bbbbbbbbbbbb (2 commits)."]);
   const own = GitHub.approval({ ...ws, approval: { id: "ap_3", branch: "mosso/x", own: true, forced: true, commit: "b".repeat(40), previous: "a".repeat(40), discards: 1, expires_at: expires } });
   assert.strictEqual(own.lines[0], "mosso/x is one of this workspace's own branches.");
+  const unclaimed = GitHub.approval({ ...ws, approval: { id: "ap_4", branch: "fix/a-uat", unclaimed: true, commit: "b".repeat(40), previous: "a".repeat(40), expires_at: expires } });
+  assert.strictEqual(unclaimed.lines[0], "fix/a-uat is named like this workspace's branches, but someone else created it on GitHub.");
   const created = GitHub.approval({ ...ws, approval: { id: "ap_4", branch: "feature/new", commit: "b".repeat(40), adds: 1, expires_at: expires } });
   assert.strictEqual(created.lines[1], "The branch does not exist on GitHub yet: it is created at bbbbbbbbbbbb.");
 });

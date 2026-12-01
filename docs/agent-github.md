@@ -24,7 +24,7 @@ argument.
 
 | Tool | What it does |
 | --- | --- |
-| `github_push` | Pushes `HEAD` (default) or a local branch to a branch on GitHub, creating it if needed. Only committed work. A fast-forward of one of the workspace's own branches is pushed at once; a push to any other branch, or one that replaces history (`force: true`), waits for [your approval](#pushes-that-need-your-approval). |
+| `github_push` | Pushes `HEAD` (default) or a local branch to a branch on GitHub, creating it if needed. Only committed work. A push that creates one of the workspace's branches, or fast-forwards one it created, happens at once; a push to any other branch (including one someone else created under the workspace's names), or one that replaces history (`force: true`), waits for [your approval](#pushes-that-need-your-approval). |
 | `github_create_pr` | Opens a pull request from one of the workspace's branches (already pushed) into a base branch (default: the workspace's base). If one is already open from that head into that base, returns it (`"created": false`). |
 | `github_list_prs` | Lists the pull requests from the workspace's branches (`state`: `open`, `closed`, `all`). |
 | `github_get_pr` | Reads one of the workspace's pull requests: title, description, state, draft, merged, mergeable, head and base. |
@@ -40,45 +40,102 @@ field (such as `repo`) is an error, not ignored.
 
 ### Branches
 
-The workspace's **own branches** are its working branch `mosso/<12 hex>`
-and branches named after it: `mosso/<12 hex>-<suffix>`, where the suffix is
-letters, digits, `.`, `_` and `-` (up to 50), for example
-`mosso/0a1b2c3d4e5f-uat`. They are the only branches Mosso pushes for the
-agent without asking you. The working branch name starts out random, so one
-workspace's branches never match another's; once Claude renames it (below),
-the own branches are the new name and `<new name>-<suffix>`.
+A workspace's branches are **named** after its working branch: the working
+branch itself (`mosso/<12 hex>` when the workspace is created) and the
+working branch followed by `-<suffix>`, where the suffix is letters, digits,
+`.`, `_` and `-` (up to 50), for example `mosso/0a1b2c3d4e5f-uat`.
+
+A name is not ownership. A branch is one of the workspace's **own** only if
+it is named that way **and** the workspace created it on GitHub. Mosso keeps
+the list of branches the workspace created (`owned`, saved with the
+workspace):
+
+- A push (`github_push`, or Create PR for the working branch) to a named
+  branch that **does not exist** on GitHub happens at once and creates it.
+  It is pushed with a lease that the branch does not exist
+  (`--force-with-lease=refs/heads/<branch>:`), so if someone creates the
+  branch between Mosso's check and its push, GitHub refuses the push and
+  nothing of theirs is touched. Only a push that created a branch adds it
+  to the list.
+- A fast-forward of a branch **the workspace created** happens at once.
+- Any other push to an existing branch waits for your approval. That
+  includes a named branch someone else created, for example after a rename
+  (`fix/a-uat`, made by a colleague): the card says it is *named like this
+  workspace's branches, but someone else created it*. Approving a push does
+  not make the branch the workspace's: the next push asks again. A matching
+  name, a successful lease or a fetched commit never adds a branch to the
+  list.
+- Create PR refuses to push to, or open a pull request from, a working
+  branch that exists on GitHub but that the workspace did not create
+  (*the working branch exists on GitHub, but this workspace did not create
+  it*). Ask Claude to rename the working branch to a free name, or to push
+  to it with your approval.
+- `github_create_pr`, `github_get_pr`, `github_update_pr` and
+  `github_list_prs` only treat pull requests whose head the workspace
+  created as its own.
+- Replacing history (`force: true`) needs approval on every branch, the
+  workspace's own included, as before.
+
+Workspaces saved before Mosso kept this list get one when they are loaded,
+from what they already trusted: the working branch if Mosso pushed it or it
+has a pull request, and the tracked branches and pull request heads named
+after the working branch. Those branches are random `mosso/<12 hex>` names
+that only Mosso pushed. Any other branch must be created by the workspace
+from now on.
 
 ### Naming the workspace
 
 A new workspace's working branch is `mosso/<12 hex>` and it has no title.
-Until it has both a title and a non-random branch, every turn's system
-prompt asks Claude to call `name_workspace` in its first turn, before
-pushing, with a short title of the work and a meaningful branch name. The
-branch follows the naming convention in the workspace's **agent
-instructions** or your messages if there is one (for example *"Name
-branches `feature/<JIRA key>-<summary>`"*); otherwise Claude uses
-`mosso/<short-kebab-case-summary>`, such as `mosso/fix-login-redirect`.
+The system prompt of every turn tracks four things separately: whether the
+workspace has a title, whether the branch still has its random name,
+whether Mosso published it, and so whether it can still be renamed. While
+the branch is random and unpublished, it asks Claude to call
+`name_workspace` in its first turn, before pushing, with a short title of
+the work and a meaningful branch name. If only the title is missing, it
+asks for the title alone. The branch follows the naming convention in the
+workspace's **agent instructions** or your messages if there is one (for
+example *"Name branches `feature/<JIRA key>-<summary>`"*); otherwise Claude
+uses `mosso/<short-kebab-case-summary>`, such as `mosso/fix-login-redirect`.
 You can also ask Claude to rename the workspace or its branch at any time.
 
-Renaming is safe by construction, because own branches are pushed without
-your approval:
+The system prompt is written when a turn starts. It says that a rename
+during the turn replaces the branch name it gives everywhere, including in
+`<branch>-<suffix>`, and to leave `branch` and `head` out of `github_push`
+and `github_create_pr`, which then default to the current working branch.
+The tool's answer repeats this with the new name.
 
-- Only a working branch that was never pushed can be renamed: not after
-  Create PR or `github_push` sent it (or a `<branch>-<suffix>` branch) to
-  GitHub, nor once the workspace has a pull request. Claude is told to ask
-  you to rename it on GitHub instead. The title can always change.
-- The new name must not exist on GitHub, and no branch there may be
-  `<new name>-<suffix>` (renaming to `release` while `release-1.0` exists
-  is refused); it must not be the base branch.
-- It must not overlap another Mosso workspace's branches in the same
-  repository in either direction (equal, or one being the other plus
-  `-<suffix>`). One rename runs at a time across the server.
+Rules for renaming:
+
+- Only a working branch Mosso has not published can be renamed: not after
+  Create PR or `github_push` created it or a `<branch>-<suffix>` branch,
+  nor once the workspace has a pull request. Claude is told to ask you to
+  rename it on GitHub instead. The title can always change. A working
+  branch someone else created under the workspace's name does not stop a
+  rename, so the workspace can move away from it.
+- The new name must not be the base branch, and must not overlap another
+  Mosso workspace's branches in the same repository in either direction
+  (equal, or one being the other plus `-<suffix>`). One rename runs at a
+  time across the server, so two workspaces cannot take the same name.
+- As a courtesy, a name that exists on GitHub, or that has a
+  `<new name>-<suffix>` branch there (`release` while `release-1.0`
+  exists), is refused. This check is not what protects other people's
+  branches, since anyone can create one later: ownership (above) is.
 - Mosso renames the local branch in the sandbox's checkout too, if it still
-  has the old name.
+  has the old name. It never overwrites a local branch: if the checkout has
+  local branches under both names, the call fails with *renamed nothing*,
+  and nothing changes in the sandbox, the mirror or the saved workspace.
+  If Claude already renamed the local branch with Git, Mosso only updates
+  its own records.
 
 The chat shows a card for each change (**Titled the workspace "…"; Renamed
 the working branch mosso/… → feature/…**). The title and branch are saved
-with the workspace (`title` in its JSON state, `branch` in its row).
+with the workspace (`title` and `owned` in its JSON state, `branch` in its
+row).
+
+Other workspaces' `mosso/*` branches are refused outright by `github_push`
+and `github_fetch`. A workspace renamed to another name (`feature/a`) is not
+covered by that prefix rule; another workspace can fetch it, and pushing to
+it needs approval like any branch that workspace did not create.
 
 For several pull requests, Claude uses one head branch per base branch:
 
@@ -409,6 +466,19 @@ Events: `tool_call` (`call`: `id`, `name`, `arguments`) and `tool_result`
   while Mosso is stopped run once after the restart, with pull requests and
   tracked branches surviving another restart; an old worker replaced when
   idle; a fetch of another workspace's branch refused.
+- Naming and ownership (`internal/github/rename_test.go`,
+  `internal/server/naming_test.go`, run with `-race` too): rename then
+  push, create a pull request and Create PR in one turn with default
+  arguments; renaming without a title; branches others create after a
+  rename, under the name and under `-<suffix>`, needing approval every
+  time, with their pull requests not the workspace's; a branch created
+  between Mosso's check and its push refused by the lease; Create PR
+  refusing a working branch someone else created, and renaming away from
+  it; local branch collisions failing with nothing changed; concurrent
+  renames, pushes and fetches (one workspace, and two workspaces racing for
+  one name); ownership saved, restored and worked out for workspaces saved
+  before it was kept; the naming prompt's states; forced pushes of owned
+  branches still needing approval.
 - `node --test internal/server/webtest/*.test.js`: the header's pull
   requests, the chat cards and the approval card's text (`github.test.js`).
 - To look at it: `MOSSO_FAKE_ADDR=127.0.0.1:8099 MOSSO_FAKE_SCENARIO=github
@@ -432,6 +502,14 @@ Connected), but did not run a live turn.
 - A working branch that was pushed cannot be renamed by Mosso (GitHub's
   rename API, which also moves open pull requests, is not used yet); you
   rename it on GitHub, and the workspace keeps pushing to the old name.
+- If saving the workspace fails right after a rename (the database is
+  unavailable), the workspace is marked unsaved; a restart before a later
+  save succeeds brings back the old branch name, while the sandbox's local
+  branch keeps the new one. Create PR still publishes `HEAD`, to the old
+  name.
+- Ownership is only as complete as Mosso's records: a branch the workspace
+  created through Mosso and then someone deleted and recreated on GitHub
+  is still treated as the workspace's (fast-forwards only, with a lease).
 - Pull requests whose head is not one of the workspace's own branches still
   cannot be read or changed with the tools, even after the agent pushed to
   that branch.

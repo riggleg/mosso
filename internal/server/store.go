@@ -132,6 +132,12 @@ type workspaceState struct {
 	QueuePaused string          `json:"queue_paused,omitempty"`
 	// Title is the workspace's title in the sidebar (see workspace.Title).
 	Title string `json:"title,omitempty"`
+	// Owned are the branches the workspace created on GitHub (see
+	// workspace.owned). OwnedTracked says Owned is that list; records
+	// from before Mosso kept it have false, and loadWorkspace works the
+	// list out (see legacyOwned).
+	Owned        []string `json:"owned,omitempty"`
+	OwnedTracked bool     `json:"owned_tracked,omitempty"`
 }
 
 // store keeps workspaces and their chats in a SQLite database. It is the

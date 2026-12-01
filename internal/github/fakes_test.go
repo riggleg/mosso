@@ -46,7 +46,10 @@ func gitCmd(dir, stdin string, env []string, args ...string) (string, error) {
 
 var isolatedHome string
 
-// isolatedEnv keeps the developer's Git configuration out of the tests.
+// isolatedEnv keeps the developer's Git configuration out of the tests. It
+// also turns off automatic maintenance, which recent Git runs detached in
+// the background after commits and fetches: a git process still writing to
+// a test's directory makes its cleanup fail.
 func isolatedEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -56,7 +59,9 @@ func isolatedEnv() []string {
 	}
 	return append(env, "HOME="+isolatedHome, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
-		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com")
+		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=gc.auto", "GIT_CONFIG_VALUE_0=0",
+		"GIT_CONFIG_KEY_1=maintenance.auto", "GIT_CONFIG_VALUE_1=false")
 }
 
 func requireGit(t *testing.T) string {
