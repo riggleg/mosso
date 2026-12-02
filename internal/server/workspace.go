@@ -36,11 +36,16 @@ const publishTimeout = 5 * time.Minute
 // persistent sandbox. Its name is the sandbox's name. It outlives the
 // sandbox: once terminated, it is kept with its conversation as history.
 type workspace struct {
-	Name    string         `json:"name"`
-	Repo    string         `json:"repo"`
-	Base    string         `json:"base"`
-	BaseSHA string         `json:"base_sha"`
-	Branch  string         `json:"branch"`
+	Name    string `json:"name"`
+	Repo    string `json:"repo"`
+	Base    string `json:"base"`
+	BaseSHA string `json:"base_sha"`
+	// Branch is the working branch: mosso/<random> at first, until the
+	// agent renames it (see toolNameWorkspace). Guarded by Server.mu.
+	Branch string `json:"branch"`
+	// Title is a short description of the work, shown in the sidebar;
+	// the agent sets it. Empty until then. Guarded by Server.mu.
+	Title   string         `json:"title,omitempty"`
 	Dir     string         `json:"dir"`
 	Sandbox vercel.Sandbox `json:"sandbox"`
 	// Model is the Claude model every turn runs with, chosen when the
@@ -122,6 +127,11 @@ type workspace struct {
 	// and working branch: ones the agent fetched, pushed or opened a pull
 	// request into. Guarded by Server.mu.
 	branches []string
+	// owned are the branches this workspace created on GitHub (see
+	// github.PushOptions.Owned and claimLocked): only these, and branches
+	// that do not exist yet, are pushed without the user's approval, and
+	// only their pull requests are the workspace's. Guarded by Server.mu.
+	owned []string
 	// toolCalls are the agent's tool calls being run; guarded by
 	// Server.mu. toolSem lets one of them run at a time.
 	toolCalls map[string]bool
@@ -856,9 +866,23 @@ func (s *Server) workspacePullRequest(w http.ResponseWriter, r *http.Request) {
 		fail(err)
 		return
 	}
+	s.mu.Lock()
+	owned := slices.Clone(ws.owned)
+	s.mu.Unlock()
 	pub, err := s.gitPublish(git, ctx, gh, github.PublishOptions{
-		Title: req.Title, Body: req.Body, Draft: req.Draft, Secrets: secrets,
+		Title: req.Title, Body: req.Body, Draft: req.Draft, Secrets: secrets, Owned: owned,
 	})
+	// A publish that created the branch but could not open the pull
+	// request returns both: the branch is the workspace's all the same,
+	// and saved as such now, so publishing again only opens the pull
+	// request.
+	if pub != nil && pub.BranchCreated {
+		s.mu.Lock()
+		claimLocked(ws, pub.Branch)
+		ws.pushed = pub.Commit
+		s.persistLocked(ws)
+		s.mu.Unlock()
+	}
 	if errors.Is(err, github.ErrNoChanges) {
 		s.addEntry(ws.chat, chatEntry{Type: "notice", Text: "Nothing to publish yet: the branch has no commits or changes beyond " + ws.Base + "."})
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
@@ -869,7 +893,8 @@ func (s *Server) workspacePullRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	rec := pullRequestRecord{Number: pub.Number, URL: pub.URL, Head: ws.Branch, Base: ws.Base, By: "user"}
+	// The mirror's working branch is the one published.
+	rec := pullRequestRecord{Number: pub.Number, URL: pub.URL, Head: pub.Branch, Base: ws.Base, By: "user"}
 	if pub.Created {
 		rec.Title, rec.Draft = req.Title, req.Draft
 	} else if i := slices.IndexFunc(ws.PullRequests, func(p pullRequestRecord) bool { return p.Number == pub.Number }); i >= 0 {
@@ -881,7 +906,7 @@ func (s *Server) workspacePullRequest(w http.ResponseWriter, r *http.Request) {
 	ws.chat.add(chatEntry{Type: "pull_request", PullRequest: pub})
 	s.persistLocked(ws)
 	s.mu.Unlock()
-	log.Printf("workspace %s: pushed %s to %s (forced=%t), pull request %s (created=%t)", ws.Name, pub.Commit, ws.Branch, pub.Forced, pub.URL, pub.Created)
+	log.Printf("workspace %s: pushed %s to %s (forced=%t), pull request %s (created=%t)", ws.Name, pub.Commit, pub.Branch, pub.Forced, pub.URL, pub.Created)
 	status := http.StatusOK
 	if pub.Created {
 		status = http.StatusCreated

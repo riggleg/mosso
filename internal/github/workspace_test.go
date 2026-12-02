@@ -20,6 +20,9 @@ type workspaceEnv struct {
 	opts    CloneOptions
 	base    string
 	mirror  *Mirror
+	// owned are the branches the workspace created, kept like the
+	// server keeps them (see PushOptions.Owned).
+	owned []string
 }
 
 // newWorkspace clones the fake repository into a local "sandbox" directory.
@@ -59,9 +62,32 @@ func newWorkspace(t *testing.T, private bool) *workspaceEnv {
 
 func (e *workspaceEnv) publish(t *testing.T, title string, secrets ...string) (*Published, error) {
 	t.Helper()
-	return e.mirror.Publish(context.Background(), e.gh.client(), PublishOptions{
+	return e.publishWith(e.mirror, context.Background(), e.gh.client(), PublishOptions{
 		Title: title, Body: "Body text.", Secrets: secrets,
 	})
+}
+
+// publishWith publishes with the branches the workspace owns, and records
+// the working branch as owned if the publish created it, even if opening
+// the pull request then failed, like the server.
+func (e *workspaceEnv) publishWith(m *Mirror, ctx context.Context, gh *Client, opts PublishOptions) (*Published, error) {
+	opts.Owned = e.owned
+	pub, err := m.Publish(ctx, gh, opts)
+	if pub != nil && pub.BranchCreated {
+		e.owned = append(e.owned, pub.Branch)
+	}
+	return pub, err
+}
+
+// pushWith pushes with the branches the workspace owns, and records the
+// branch as owned if the push created it.
+func (e *workspaceEnv) pushWith(m *Mirror, ctx context.Context, tok Token, opts PushOptions) (*Pushed, error) {
+	opts.Owned = e.owned
+	p, err := m.Push(ctx, tok, opts)
+	if err == nil && p.Created {
+		e.owned = append(e.owned, p.Branch)
+	}
+	return p, err
 }
 
 func (e *workspaceEnv) sync(t *testing.T) Synced {

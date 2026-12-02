@@ -23,6 +23,7 @@ func testRecord(name string) workspaceRecord {
 			LastSeq: 7, SessionID: testSessionID, Pushed: testCommitSHA,
 			PullRequest: &github.PullRequest{Number: 3, URL: "https://github.com/octo/widgets/pull/3"},
 			Attachments: []attachment{{ID: "a1", Name: "x.png", Size: 3, Type: "image/png", Image: true}},
+			Title:       "Fix the widgets",
 		},
 	}
 }

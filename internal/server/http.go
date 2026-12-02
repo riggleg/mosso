@@ -54,6 +54,12 @@ type Server struct {
 	// tools.go); replaced in tests.
 	gitPush  func(*github.Mirror, context.Context, github.Token, github.PushOptions) (*github.Pushed, error)
 	gitFetch func(*github.Mirror, context.Context, github.Token, ...string) (map[string]string, error)
+	// gitRename renames a workspace's working branch (see
+	// toolNameWorkspace); replaced in tests.
+	gitRename func(*github.Mirror, context.Context, string) error
+	// renameMu lets one workspace at a time rename its working branch, so
+	// two cannot take the same name.
+	renameMu sync.Mutex
 	// approvalTimeout is how long a push waits for the user's approval;
 	// shortened in tests.
 	approvalTimeout time.Duration
@@ -127,6 +133,7 @@ func New(client *vercel.Client) *Server {
 		gitPublish:      (*github.Mirror).Publish,
 		gitPush:         (*github.Mirror).Push,
 		gitFetch:        (*github.Mirror).Fetch,
+		gitRename:       (*github.Mirror).Rename,
 		approvalTimeout: approvalTimeout,
 		workerBinary:    worker.Binary,
 		sandboxes:       map[string]vercel.Sandbox{},

@@ -20,6 +20,9 @@ const (
 	ToolUpdatePR = "github_update_pr"
 	ToolChecks   = "github_checks"
 	ToolFetch    = "github_fetch"
+	// ToolNameWorkspace titles the workspace in Mosso's sidebar and
+	// renames its working branch.
+	ToolNameWorkspace = "name_workspace"
 )
 
 // Tool describes one tool to MCP clients.
@@ -28,7 +31,8 @@ type Tool struct {
 	Title       string          `json:"title,omitempty"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
-	// Writes says the tool changes something on GitHub.
+	// Writes says the tool changes something (on GitHub, or the
+	// workspace's name), so its outcome is shown in the chat.
 	Writes bool `json:"-"`
 }
 
@@ -39,8 +43,8 @@ var Tools = []Tool{
 		Title: "Push to GitHub",
 		Description: "Push committed work from the sandbox to a branch of the repository on GitHub, creating the branch if needed. " +
 			"Mosso runs the push on its server with its own credentials; uncommitted changes are not pushed (commit first). " +
-			"This workspace's own branches are the working branch, and the working branch followed by \"-\" and a short suffix (for example <working branch>-uat), one per pull request target: a fast-forward push to one of them happens at once. " +
-			"Two things need the user's approval, which Mosso asks for in its UI while this call waits (up to 8 minutes): pushing to any other branch (one the user or someone else made), and replacing a branch's history with force: true (after a rebase or an amend). " +
+			"This workspace's own branches are the working branch, and the working branch followed by \"-\" and a short suffix (for example <working branch>-uat), one per pull request target, once this workspace created them: a push that creates one, or fast-forwards one it created, happens at once. " +
+			"Two things need the user's approval, which Mosso asks for in its UI while this call waits (up to 8 minutes): pushing to any other branch (one the user or someone else made, even under one of this workspace's names), and replacing a branch's history with force: true (after a rebase or an amend). " +
 			"Do either only when the user or the workspace instructions asked for that branch to be updated or force-pushed; otherwise push to one of the workspace's own branches. " +
 			"Without force, a push that is not a fast-forward is refused (rebase onto or merge origin/<branch>, or push to a new branch). " +
 			"A forced push only replaces the commit you last saw as origin/<branch>: github_fetch the branch before rewriting it. " +
@@ -147,6 +151,24 @@ var Tools = []Tool{
   "additionalProperties": false
 }`),
 	},
+	{
+		Name:  ToolNameWorkspace,
+		Title: "Name this workspace",
+		Description: "Give this workspace a short title, shown in Mosso's sidebar, and rename its working branch to something meaningful. " +
+			"Call it once you understand the task, before your first push, and again if the task changes enough that the title no longer fits. " +
+			"The branch name follows the naming convention in the workspace instructions or the user's messages if they give one; otherwise use mosso/<short-kebab-case-summary> (for example mosso/fix-login-redirect). " +
+			"The working branch can only be renamed before it, or any <working branch>-<suffix> branch, is pushed to GitHub, and only to a name no branch on GitHub uses (neither the name nor <name>-<suffix>); Mosso also renames the local branch in the checkout if it still has the old name, but never over an existing local branch with the new name (then nothing changes and the call fails). " +
+			"Give title, branch or both; what is not given stays as it is. After a rename, use the new name everywhere (it replaces the working branch named in your instructions), and leave branch and head out of github_push and github_create_pr to use it.",
+		InputSchema: json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "title": {"type": "string", "maxLength": 80, "description": "Short title of the work, for the sidebar, for example \"Fix the login redirect loop\"."},
+    "branch": {"type": "string", "description": "New name of the working branch."}
+  },
+  "additionalProperties": false
+}`),
+		Writes: true,
+	},
 }
 
 // FindTool returns the tool called name.
@@ -190,5 +212,9 @@ type (
 	}
 	FetchArgs struct {
 		Branch string `json:"branch"`
+	}
+	NameWorkspaceArgs struct {
+		Title  *string `json:"title"`
+		Branch string  `json:"branch"`
 	}
 )

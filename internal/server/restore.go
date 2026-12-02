@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -137,6 +138,33 @@ func (s *Server) Restore(ctx context.Context, dbPath, legacyDir string) error {
 	return nil
 }
 
+// legacyOwned works out which branches a workspace saved before Mosso kept
+// track of ownership created on GitHub. Until then, Mosso trusted every
+// branch named as the workspace's (its random mosso/<hex> working branch,
+// and that followed by -<suffix>), which only Mosso pushed. It keeps that
+// trust for the ones it knows it pushed or used: the working branch if
+// Mosso pushed it or it has a pull request, and the tracked branches and
+// pull request heads named as the workspace's. Anything else must be
+// created by the workspace from now on to be its own.
+func legacyOwned(rec workspaceRecord) []string {
+	var out []string
+	add := func(b string) {
+		if github.OwnBranch(rec.Branch, b) && !slices.Contains(out, b) {
+			out = append(out, b)
+		}
+	}
+	if rec.Pushed != "" || rec.PullRequest != nil {
+		add(rec.Branch)
+	}
+	for _, b := range rec.Branches {
+		add(b)
+	}
+	for _, pr := range rec.PullRequests {
+		add(pr.Head)
+	}
+	return out
+}
+
 // loadWorkspace rebuilds a workspace from its record, as last saved, and
 // lists it. It does not contact the sandbox; reconnect does.
 func (s *Server) loadWorkspace(rec workspaceRecord) (*workspace, error) {
@@ -155,6 +183,11 @@ func (s *Server) loadWorkspace(rec workspaceRecord) (*workspace, error) {
 		branches:     rec.Branches,
 		Queue:        rec.Queue,
 		QueuePaused:  rec.QueuePaused,
+		Title:        rec.Title,
+		owned:        rec.Owned,
+	}
+	if !rec.OwnedTracked {
+		ws.owned = legacyOwned(rec)
 	}
 	if ws.PullRequest != nil && len(ws.PullRequests) == 0 {
 		// Saved before Mosso kept a list.
@@ -680,7 +713,8 @@ func (s *Server) saveLocked(ws *workspace) error {
 			BaseSHA: ws.BaseSHA, Dir: ws.Dir, Sandbox: ws.Sandbox, ExpiresAt: ws.ExpiresAt, PullRequest: ws.PullRequest,
 			Pushed: ws.pushed, SessionID: ws.chat.sessionID, LastSeq: ws.lastSeq, TaskRunning: ws.taskRunning,
 			QueuedPrompt: ws.queuedPrompt, PullRequests: ws.PullRequests, Branches: ws.branches,
-			Queue: ws.Queue, QueuePaused: ws.QueuePaused,
+			Queue: ws.Queue, QueuePaused: ws.QueuePaused, Title: ws.Title,
+			Owned: ws.owned, OwnedTracked: true,
 		},
 	}
 	for _, a := range ws.attachments {

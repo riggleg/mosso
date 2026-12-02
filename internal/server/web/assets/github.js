@@ -47,7 +47,9 @@ const GitHub = (() => {
 
   // toolName labels a tool Claude called: Mosso's tools by their own name.
   function toolName(name) {
-    return name && name.startsWith(MCP_PREFIX) ? "GitHub · " + name.slice(MCP_PREFIX.length).replace(/^github_/, "") : name;
+    if (!name || !name.startsWith(MCP_PREFIX)) return name;
+    const tool = name.slice(MCP_PREFIX.length);
+    return tool.startsWith("github_") ? "GitHub · " + tool.slice("github_".length) : "Mosso · " + tool.replace(/_/g, " ");
   }
 
   // toolSummary is a one-line summary of a call of one of Mosso's tools,
@@ -69,6 +71,8 @@ const GitHub = (() => {
         return input.branch ? `origin/${input.branch}` : "";
       case "github_list_prs":
         return input.state || "all";
+      case "name_workspace":
+        return [input.title, input.branch].filter(Boolean).join(" · ");
     }
     return "";
   }
@@ -81,7 +85,13 @@ const GitHub = (() => {
     if (!a) return null;
     const sha = (s) => (s || "").slice(0, 12);
     const commits = (n) => (n === 1 ? "1 commit" : `${n} commits`);
-    const whose = a.base ? "this workspace's base branch" : a.own ? "one of this workspace's own branches" : "not one of this workspace's own branches";
+    const whose = a.base
+      ? "this workspace's base branch"
+      : a.own
+        ? "one of this workspace's own branches"
+        : a.unclaimed
+          ? "named like this workspace's branches, but someone else created it on GitHub"
+          : "not one of this workspace's own branches";
     const lines = [`${a.branch} is ${whose}.`];
     if (a.forced) {
       lines.push(
