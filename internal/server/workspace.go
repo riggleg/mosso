@@ -872,6 +872,17 @@ func (s *Server) workspacePullRequest(w http.ResponseWriter, r *http.Request) {
 	pub, err := s.gitPublish(git, ctx, gh, github.PublishOptions{
 		Title: req.Title, Body: req.Body, Draft: req.Draft, Secrets: secrets, Owned: owned,
 	})
+	// A publish that created the branch but could not open the pull
+	// request returns both: the branch is the workspace's all the same,
+	// and saved as such now, so publishing again only opens the pull
+	// request.
+	if pub != nil && pub.BranchCreated {
+		s.mu.Lock()
+		claimLocked(ws, pub.Branch)
+		ws.pushed = pub.Commit
+		s.persistLocked(ws)
+		s.mu.Unlock()
+	}
 	if errors.Is(err, github.ErrNoChanges) {
 		s.addEntry(ws.chat, chatEntry{Type: "notice", Text: "Nothing to publish yet: the branch has no commits or changes beyond " + ws.Base + "."})
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
@@ -882,9 +893,6 @@ func (s *Server) workspacePullRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if pub.BranchCreated {
-		claimLocked(ws, pub.Branch)
-	}
 	// The mirror's working branch is the one published.
 	rec := pullRequestRecord{Number: pub.Number, URL: pub.URL, Head: pub.Branch, Base: ws.Base, By: "user"}
 	if pub.Created {

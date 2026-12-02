@@ -40,6 +40,9 @@ type fakeGitHubAPI struct {
 	syncErr   error
 	syncs     int
 	noChanges bool
+	// prErr, if set, is returned by publish after it created the branch,
+	// like Mirror.Publish when GitHub fails to open the pull request.
+	prErr     error
 	publishes []github.PublishOptions
 	pubTokens []github.Token
 
@@ -316,6 +319,9 @@ func (f *fakeGitHubAPI) publish(m *github.Mirror, _ context.Context, gh *github.
 	created := f.remote[branch] == ""
 	f.remote[branch] = testCommitSHA
 	out := &github.Published{Branch: branch, Commit: testCommitSHA, BranchCreated: created}
+	if f.prErr != nil {
+		return out, f.prErr
+	}
 	for _, p := range f.pulls {
 		if p["head"] == branch && p["base"] == "main" && p["state"] == "open" {
 			out.PullRequest = github.PullRequest{Number: p["number"].(int), URL: p["html_url"].(string)}

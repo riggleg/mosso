@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -270,16 +272,23 @@ func TestCreatePRRefusesAWorkingBranchSomeoneElseCreated(t *testing.T) {
 // (local branches under both names), neither the branch nor the title
 // changes, in memory or in the chat.
 func TestFailedRenameChangesNothing(t *testing.T) {
+	// 3: local branches under both names; 4: under neither.
+	for code, want := range map[int]string{3: "never overwrites a local branch", 4: "has no local branch named"} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) { testFailedRename(t, code, want) })
+	}
+}
+
+func testFailedRename(t *testing.T, code int, want string) {
 	srv, fake, _, ws := toolServer(t)
 	fake.exitFor = func(cmd map[string]any) int {
 		b, _ := json.Marshal(cmd["args"])
 		if strings.Contains(string(b), "git branch -m") {
-			return 3
+			return code
 		}
 		return 0
 	}
 	answers := runTurn(t, srv, fake, ws.Name, call(worker.ToolNameWorkspace, `{"title":"Fix","branch":"fix/taken"}`))
-	if f := answers[0].failure(); !strings.Contains(f, "renamed nothing") {
+	if f := answers[0].failure(); !strings.Contains(f, "renamed nothing") || !strings.Contains(f, want) {
 		t.Fatalf("rename: %q", f)
 	}
 	if got := getTestWorkspace(t, srv, ws.Name); got.Branch != ws.Branch || got.Title != "" {
@@ -410,5 +419,57 @@ func TestNamingPromptStates(t *testing.T) {
 				t.Errorf("%s: prompt lacks %q:\n%s", c.name, w, p)
 			}
 		}
+	}
+}
+
+// TestCreatePRRetryAfterThePullRequestFailed: Create PR creates the working
+// branch, then GitHub fails to open the pull request. The branch is the
+// workspace's from then on, saved as such, so Create PR again opens the
+// pull request: no approval, no rename, and the branch can no longer be
+// renamed.
+func TestCreatePRRetryAfterThePullRequestFailed(t *testing.T) {
+	srv, fake, api, ws := toolServer(t)
+	st, err := openStore(filepath.Join(t.TempDir(), "mosso.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	srv.store = st
+	srv.mu.Unlock()
+	api.mu.Lock()
+	api.prErr = errors.New("github api: status 502: Server Error")
+	api.mu.Unlock()
+
+	rec := do(t, srv.Handler(), http.MethodPost, "/workspaces/"+ws.Name+"/pull-request", `{"title":"Fix"}`)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "502") {
+		t.Fatalf("publish status = %d: %s", rec.Code, rec.Body)
+	}
+	srv.mu.Lock()
+	owned, pushed := slices.Clone(srv.workspaces[ws.Name].owned), srv.workspaces[ws.Name].pushed
+	srv.mu.Unlock()
+	if !slices.Equal(owned, []string{ws.Branch}) || pushed != testCommitSHA {
+		t.Fatalf("owned = %v, pushed = %q", owned, pushed)
+	}
+	records, err := st.load()
+	if err != nil || len(records) != 1 || !slices.Equal(records[0].Owned, []string{ws.Branch}) {
+		t.Fatalf("saved = %+v, %v", records, err)
+	}
+
+	api.mu.Lock()
+	api.prErr = nil
+	api.mu.Unlock()
+	rec = do(t, srv.Handler(), http.MethodPost, "/workspaces/"+ws.Name+"/pull-request", `{"title":"Fix"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("publish again status = %d: %s", rec.Code, rec.Body)
+	}
+	api.mu.Lock()
+	retry := api.publishes[len(api.publishes)-1]
+	api.mu.Unlock()
+	if !slices.Contains(retry.Owned, ws.Branch) {
+		t.Fatalf("retry owned = %v", retry.Owned)
+	}
+	answers := runTurn(t, srv, fake, ws.Name, call(worker.ToolNameWorkspace, `{"branch":"fix/late"}`))
+	if f := answers[0].failure(); !strings.Contains(f, "keeps its name") {
+		t.Fatalf("rename after publish: %q", f)
 	}
 }

@@ -243,3 +243,67 @@ func (e *workspaceEnv) remoteHas(t *testing.T, branch string) bool {
 	_, err := gitCmd(e.gh.bare, "", nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
 	return err == nil
 }
+
+// TestPublishThatCannotOpenThePullRequestKeepsTheBranch: the push creates
+// the working branch, then GitHub fails to open the pull request. The
+// result still says the branch was created, so the workspace owns it, and
+// publishing again opens the pull request without pushing or asking.
+func TestPublishThatCannotOpenThePullRequestKeepsTheBranch(t *testing.T) {
+	e := newWorkspace(t, false)
+	head := e.commitWork(t, "mine\n")
+	e.gh.mu.Lock()
+	e.gh.pullStatus = 502
+	e.gh.mu.Unlock()
+	pub, err := e.publish(t, "Mine")
+	if err == nil || pub == nil || !pub.BranchCreated || pub.Commit != head || pub.Number != 0 {
+		t.Fatalf("publish = %+v, %v; want the push reported with the error", pub, err)
+	}
+	if got := e.remote(t, "rev-parse", "refs/heads/"+e.opts.Branch); got != head {
+		t.Fatalf("remote branch = %s, want %s", got, head)
+	}
+	if len(e.owned) != 1 || e.owned[0] != e.opts.Branch {
+		t.Fatalf("owned = %v", e.owned)
+	}
+
+	e.gh.mu.Lock()
+	e.gh.pullStatus = 0
+	e.gh.mu.Unlock()
+	pub, err = e.publish(t, "Mine")
+	if err != nil || !pub.Created || pub.BranchCreated || pub.Number != 1 || pub.Commit != head {
+		t.Fatalf("publish again = %+v, %v", pub, err)
+	}
+	// A failure before the push reports nothing.
+	e.gh.mu.Lock()
+	e.gh.pushStatus = 403
+	e.gh.mu.Unlock()
+	e.commitWork(t, "more\n")
+	if pub, err := e.publish(t, "More"); err == nil || pub != nil {
+		t.Fatalf("publish with a failing push = %+v, %v", pub, err)
+	}
+}
+
+// TestRenameWithNeitherLocalBranchChangesNothing: if the checkout has no
+// local branch under the old or the new name, Rename fails and leaves the
+// checkout and the Mirror as they were.
+func TestRenameWithNeitherLocalBranchChangesNothing(t *testing.T) {
+	e := newWorkspace(t, false)
+	old := e.opts.Branch
+	mine := e.commitWork(t, "mine\n")
+	e.git(t, "switch", "--quiet", "--detach")
+	e.git(t, "branch", "--quiet", "-D", old)
+	e.git(t, "update-ref", "refs/remotes/origin/"+old, mine)
+
+	err := e.mirror.Rename(context.Background(), "fix/nowhere")
+	if !errors.Is(err, ErrLocalBranchMissing) || !strings.Contains(err.Error(), "renamed nothing") {
+		t.Fatalf("err = %v, want ErrLocalBranchMissing", err)
+	}
+	if b := e.mirror.Options().Branch; b != old {
+		t.Fatalf("working branch = %s, want %s", b, old)
+	}
+	if got := e.git(t, "rev-parse", "refs/remotes/origin/"+old); got != mine {
+		t.Fatal("a ref was deleted although the rename failed")
+	}
+	if out, _ := gitCmd(e.opts.Dir, "", nil, "branch", "--list", "fix/nowhere"); out != "" {
+		t.Fatalf("fix/nowhere was created: %q", out)
+	}
+}

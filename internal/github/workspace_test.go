@@ -68,11 +68,12 @@ func (e *workspaceEnv) publish(t *testing.T, title string, secrets ...string) (*
 }
 
 // publishWith publishes with the branches the workspace owns, and records
-// the working branch as owned if the publish created it.
+// the working branch as owned if the publish created it, even if opening
+// the pull request then failed, like the server.
 func (e *workspaceEnv) publishWith(m *Mirror, ctx context.Context, gh *Client, opts PublishOptions) (*Published, error) {
 	opts.Owned = e.owned
 	pub, err := m.Publish(ctx, gh, opts)
-	if err == nil && pub.BranchCreated {
+	if pub != nil && pub.BranchCreated {
 		e.owned = append(e.owned, pub.Branch)
 	}
 	return pub, err

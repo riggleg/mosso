@@ -205,11 +205,16 @@ var ErrBranchPublished = errors.New("the working branch has already been pushed 
 // local branches in the checkout, so it renamed nothing.
 var ErrLocalBranchExists = errors.New("the checkout already has a local branch with the new name")
 
+// ErrLocalBranchMissing means Rename found neither the old nor the new
+// name as a local branch in the checkout, so it renamed nothing.
+var ErrLocalBranchMissing = errors.New("the checkout has no local branch with the old or the new name")
+
 // renameScript renames the local working branch in the checkout, if it
 // still has the old name, and forgets the old branch's origin ref. It never
 // overwrites a local branch: if both names exist it exits 3, changing
 // nothing. If only the new name exists (the agent renamed the branch
-// itself), there is nothing to rename. Parameters arrive as "$@".
+// itself), there is nothing to rename; if neither exists it exits 4,
+// changing nothing. Parameters arrive as "$@".
 const renameScript = `set -euo pipefail
 old=$1 new=$2
 if git show-ref --verify --quiet "refs/heads/$old"; then
@@ -218,6 +223,9 @@ if git show-ref --verify --quiet "refs/heads/$old"; then
     exit 3
   fi
   git branch -m "$old" "$new"
+elif ! git show-ref --verify --quiet "refs/heads/$new"; then
+  echo "neither $old nor $new exists" >&2
+  exit 4
 fi
 git update-ref -d "refs/remotes/origin/$old" 2>/dev/null || true
 echo renamed`
@@ -254,6 +262,9 @@ func (m *Mirror) Rename(ctx context.Context, branch string) error {
 	}
 	if res.ExitCode == 3 {
 		return fmt.Errorf("%w: the checkout has local branches named both %s and %s, so Mosso renamed nothing (it never overwrites a local branch). Look at both with git log; keep the work you need on one of them (for example rename or delete the other with git branch -m or git branch -d, never -D on unmerged work), then call name_workspace again", ErrLocalBranchExists, old, branch)
+	}
+	if res.ExitCode == 4 {
+		return fmt.Errorf("%w: the checkout has no local branch named %s or %s (HEAD may be detached, or the branch was renamed to something else), so Mosso renamed nothing. Check it with git status and git branch; create or rename the local branch you work on to %s (git switch -c %s, or git branch -m <branch> %s), then call name_workspace again", ErrLocalBranchMissing, old, branch, branch, branch, branch)
 	}
 	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "renamed") {
 		return fmt.Errorf("rename the branch in the sandbox: exit code %d: %s", res.ExitCode, tail(res.Stderr))
@@ -430,6 +441,13 @@ var ErrBranchNotOwned = errors.New("the working branch exists on GitHub, but thi
 // newer base) is pushed with --force-with-lease, but only if the branch on
 // GitHub is still the commit Mosso last pushed; otherwise ErrBranchMoved.
 // Nothing in the sandbox is lost if a publish fails.
+//
+// If the push succeeded but opening the pull request failed, Publish
+// returns the error together with a result describing the push (Branch,
+// Commit, Forced, BranchCreated; no pull request), so the caller can
+// record a branch it created; otherwise the result of a failure is nil.
+// Publishing again then finds the branch at the pushed commit and only
+// opens the pull request.
 func (m *Mirror) Publish(ctx context.Context, gh *Client, opts PublishOptions) (*Published, error) {
 	if strings.TrimSpace(opts.Title) == "" {
 		return nil, errors.New("publish: title is required")
@@ -497,7 +515,9 @@ func (m *Mirror) Publish(ctx context.Context, gh *Client, opts PublishOptions) (
 		Title: opts.Title, Body: opts.Body, Head: m.opts.Branch, Base: m.opts.Base, Draft: opts.Draft,
 	})
 	if err != nil {
-		return nil, err
+		// The push stands: return what it did with the error, so the
+		// caller still records a branch this call created.
+		return out, err
 	}
 	out.PullRequest, out.Created = *pr, created
 	return out, nil

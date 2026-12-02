@@ -168,6 +168,9 @@ type fakeGitHub struct {
 	// pushStatus, if set, is the HTTP status for every push request, to
 	// simulate a token without write access.
 	pushStatus int
+	// pullStatus, if set, is the HTTP status for every request to open a
+	// pull request, to simulate GitHub failing after a push.
+	pullStatus int
 	// checkRuns are the check runs of every commit; statusForbidden
 	// makes commit statuses unreadable, like a token without the
 	// Commit statuses permission.
@@ -275,6 +278,10 @@ func newFakeGitHub(t *testing.T, backend, token string, private bool) *fakeGitHu
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.pullStatus != 0 {
+			f.json(w, f.pullStatus, map[string]any{"message": "Server Error"})
+			return
+		}
 		head, _ := in["head"].(string)
 		if f.must("rev-parse", "--verify", "--quiet", "refs/heads/"+head) == "" {
 			f.json(w, 422, map[string]any{"message": "Validation Failed", "errors": []map[string]string{{"field": "head", "code": "invalid"}}})
