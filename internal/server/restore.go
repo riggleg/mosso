@@ -99,6 +99,11 @@ func (s *Server) Restore(ctx context.Context, dbPath, legacyDir string) error {
 	if s.secrets == nil {
 		s.secrets = integration.DefaultSecretStore(filepath.Dir(dbPath))
 	}
+	// A missing key only matters once there is something to connect; a
+	// key that is set but unusable is always worth saying.
+	if err := s.secrets.Ready(); err != nil && (!errors.Is(err, integration.ErrNoKey) || len(s.providers.Infos()) > 0) {
+		log.Printf("integration credentials cannot be stored or read: %v", err)
+	}
 	s.defaultImage, s.defaultSetupScript = image, script
 	// Deleting a section clears the setting; anything else unreadable
 	// means no default.

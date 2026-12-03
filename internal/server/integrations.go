@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,11 +43,20 @@ func (s *Server) RegisterProvider(p integration.Provider) error {
 // The server is the integration.Authorizer providers are given.
 var _ integration.Authorizer = (*Server)(nil)
 
-// secretName is the name of a connection's credential in the secret
-// store. Connection IDs are never reused.
-func secretName(connection int64) string {
-	return "integration-" + strconv.FormatInt(connection, 10)
+// newSecretID returns the identifier a new connection's credential is
+// stored under: 128 random bits. It is saved with the connection, so the
+// name is the same after a restart, and no other connection, database or
+// installation that shares the secret store has it.
+func newSecretID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
+
+// secretName is the name of a credential in the secret store.
+func secretName(secretID string) string { return "integration-" + secretID }
 
 // Authorize implements integration.Authorizer: it returns a connection's
 // credential if the workspace has the scope on it. The grants are read
@@ -65,6 +76,10 @@ func (s *Server) authorize(ctx context.Context, req integration.Request) (*integ
 	if s.providers.Provider(req.Provider) == nil {
 		return nil, fmt.Errorf("%w: this Mosso has no %q integration", integration.ErrDenied, req.Provider)
 	}
+	// A connection being made or revoked meanwhile is seen before or
+	// after, not in between.
+	s.connMu.RLock()
+	defer s.connMu.RUnlock()
 	s.mu.Lock()
 	ws, ok := s.workspaces[req.Workspace]
 	st, secrets := s.store, s.secrets
@@ -88,12 +103,27 @@ func (s *Server) authorize(ctx context.Context, req integration.Request) (*integ
 	if err != nil {
 		return nil, err
 	}
-	cred, err := secrets.Get(ctx, secretName(chosen.Connection.ID))
-	if errors.Is(err, integration.ErrNoSecret) {
+	if err := secrets.Ready(); err != nil {
+		return nil, fmt.Errorf("%w: Mosso cannot read stored credentials: %v", integration.ErrDenied, err)
+	}
+	s.mu.Lock()
+	secretID, err := st.connectionSecret(chosen.Connection.ID)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("read the %s connection: %w", req.Provider, err)
+	}
+	cred, err := integration.Credential(""), integration.ErrNoSecret
+	if secretID != "" {
+		cred, err = secrets.Get(ctx, secretName(secretID))
+	}
+	switch {
+	case errors.Is(err, integration.ErrNoSecret):
 		return nil, fmt.Errorf("%w: the credential of the %s connection %q is missing from %s; revoke it and connect the account again in Settings",
 			integration.ErrDenied, req.Provider, chosen.Connection.Label, secrets.Describe())
-	}
-	if err != nil {
+	case errors.Is(err, integration.ErrUnreadable):
+		return nil, fmt.Errorf("%w: the credential of the %s connection %q cannot be used: %v; start Mosso with the key it was stored under, or revoke it and connect the account again in Settings",
+			integration.ErrDenied, req.Provider, chosen.Connection.Label, err)
+	case err != nil:
 		return nil, fmt.Errorf("read the %s credential: %w", req.Provider, err)
 	}
 	return &integration.Authorization{Connection: chosen.Connection, Scopes: chosen.Access.Scopes, Credential: cred}, nil
@@ -191,11 +221,16 @@ func (s *Server) listIntegrations(w http.ResponseWriter, _ *http.Request) {
 		writeIntegrationError(w, "list the connections", err)
 		return
 	}
-	storage := ""
+	// storage_error says why credentials cannot be stored, if they
+	// cannot: accounts can then be revoked but not connected or used.
+	storage, storageErr := "", ""
 	if secrets != nil {
 		storage = secrets.Describe()
+		if err := secrets.Ready(); err != nil {
+			storageErr = err.Error()
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"providers": s.providers.Infos(), "connections": conns, "storage": storage})
+	writeJSON(w, http.StatusOK, map[string]any{"providers": s.providers.Infos(), "connections": conns, "storage": storage, "storage_error": storageErr})
 }
 
 // connectIntegration connects an account: the provider checks what the
@@ -245,6 +280,12 @@ func (s *Server) connectIntegration(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Before the provider is asked: without somewhere safe to keep the
+	// credential, nothing is connected. There is no unencrypted fallback.
+	if err := secretStore.Ready(); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "accounts cannot be connected: "+err.Error())
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
 	defer cancel()
@@ -278,28 +319,63 @@ func (s *Server) connectIntegration(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.mu.Lock()
-	conn, err := st.addConnection(integration.Connection{Provider: info.ID, Label: label, Scopes: scopes})
-	s.mu.Unlock()
-	if err != nil {
-		writeIntegrationError(w, "save the connection", err)
-		return
-	}
-	// Until the credential is stored the connection has no grants, so
-	// nothing can use it.
-	if err := secretStore.Set(r.Context(), secretName(conn.ID), account.Credential); err != nil {
-		s.mu.Lock()
-		delErr := st.deleteConnection(conn.ID)
-		s.mu.Unlock()
-		if delErr != nil {
-			log.Printf("integration %s: remove connection %d after its credential could not be stored: %v", info.ID, conn.ID, delErr)
-		}
+	conn, err := s.saveConnection(r.Context(), st, secretStore, integration.Connection{Provider: info.ID, Label: label, Scopes: scopes}, account.Credential)
+	var stored *credentialError
+	if errors.As(err, &stored) {
 		log.Printf("integration %s: store the credential: %v", info.ID, redact(err.Error(), secrets))
 		writeError(w, http.StatusInternalServerError, "the credential could not be stored in "+secretStore.Describe()+", so the account was not connected: "+redact(err.Error(), secrets))
 		return
 	}
+	if err != nil {
+		writeIntegrationError(w, "save the connection", err)
+		return
+	}
 	log.Printf("integration %s: connected %q as connection %d (scopes: %s)", info.ID, conn.Label, conn.ID, strings.Join(conn.Scopes, ", "))
 	writeJSON(w, http.StatusCreated, conn)
+}
+
+// credentialError is a failure of the secret store, as opposed to the
+// database.
+type credentialError struct{ err error }
+
+func (e *credentialError) Error() string { return e.err.Error() }
+func (e *credentialError) Unwrap() error { return e.err }
+
+// saveConnection saves a new connection and stores its credential, as one
+// step as far as revoking and authorizing are concerned (connMu). The row
+// comes first and the credential second, and revoking deletes them in the
+// opposite order, so at no point, even if Mosso stops in between, is there
+// a stored credential that no connection names. If the credential cannot
+// be stored, the connection is not kept.
+func (s *Server) saveConnection(ctx context.Context, st *store, secrets integration.SecretStore, conn integration.Connection, cred integration.Credential) (integration.Connection, error) {
+	// Finish what is started even if the request goes away meanwhile.
+	ctx = context.WithoutCancel(ctx)
+	secretID, err := newSecretID()
+	if err != nil {
+		return conn, err
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.mu.Lock()
+	conn, err = st.addConnection(conn, secretID)
+	s.mu.Unlock()
+	if err != nil {
+		return conn, err
+	}
+	if err := secrets.Set(ctx, secretName(secretID), cred); err != nil {
+		// Whatever part of it was written must not stay behind.
+		if delErr := secrets.Delete(ctx, secretName(secretID)); delErr != nil {
+			log.Printf("integration %s: remove the credential that could not be stored: %v", conn.Provider, delErr)
+		}
+		s.mu.Lock()
+		delErr := st.deleteConnection(conn.ID)
+		s.mu.Unlock()
+		if delErr != nil {
+			log.Printf("integration %s: remove connection %d after its credential could not be stored: %v", conn.Provider, conn.ID, delErr)
+		}
+		return conn, &credentialError{err}
+	}
+	return conn, nil
 }
 
 // intersection returns the elements of a that are in b.
@@ -351,26 +427,15 @@ func (s *Server) revokeIntegration(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.mu.Lock()
-	conn, err := st.connection(id)
-	s.mu.Unlock()
-	if err != nil {
-		writeIntegrationError(w, "read the connection", err)
-		return
-	}
-	// Kept only to tell the service; a missing one is fine.
-	cred, _ := secrets.Get(r.Context(), secretName(id))
-	if err := secrets.Delete(r.Context(), secretName(id)); err != nil {
+	conn, cred, err := s.removeConnection(r.Context(), st, secrets, id)
+	var stored *credentialError
+	if errors.As(err, &stored) {
 		log.Printf("integration %s: connection %d: delete the credential: %v", conn.Provider, id, err)
 		writeError(w, http.StatusInternalServerError, "the credential could not be deleted from "+secrets.Describe()+", so the connection was not revoked: "+err.Error())
 		return
 	}
-	s.mu.Lock()
-	err = st.deleteConnection(id)
-	s.mu.Unlock()
-	if err != nil && !errors.Is(err, errNoConnection) {
-		// The credential is gone, so the connection is already useless.
-		writeIntegrationError(w, "the credential was deleted, but the connection could not be removed; revoke it again", err)
+	if err != nil {
+		writeIntegrationError(w, "revoke the connection", err)
 		return
 	}
 	log.Printf("integration %s: connection %d (%q) revoked", conn.Provider, id, conn.Label)
@@ -385,6 +450,46 @@ func (s *Server) revokeIntegration(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// removeConnection deletes a connection's credential and then the
+// connection with its grants, as one step as far as connecting and
+// authorizing are concerned (connMu): a revocation cannot run in the
+// middle of the connection's creation and leave its credential behind. It
+// returns the connection and the credential it had ("" if it could not be
+// read), to tell the service. If the credential cannot be deleted, the
+// connection stays (a credentialError); if only the row cannot be, the
+// credential is gone, the connection is useless and revoking again
+// removes it.
+func (s *Server) removeConnection(ctx context.Context, st *store, secrets integration.SecretStore, id int64) (integration.Connection, integration.Credential, error) {
+	ctx = context.WithoutCancel(ctx)
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.mu.Lock()
+	conn, err := st.connection(id)
+	secretID := ""
+	if err == nil {
+		secretID, err = st.connectionSecret(id)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return conn, "", err
+	}
+	var cred integration.Credential
+	if secretID != "" {
+		// Kept only to tell the service; one that cannot be read is fine.
+		cred, _ = secrets.Get(ctx, secretName(secretID))
+		if err := secrets.Delete(ctx, secretName(secretID)); err != nil {
+			return conn, "", &credentialError{err}
+		}
+	}
+	s.mu.Lock()
+	err = st.deleteConnection(id)
+	s.mu.Unlock()
+	if err != nil {
+		return conn, "", fmt.Errorf("the credential was deleted, but the connection could not be removed; revoke it again: %w", err)
+	}
+	return conn, cred, nil
 }
 
 // grantRequest is the body that sets a grant.

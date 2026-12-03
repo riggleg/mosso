@@ -534,14 +534,26 @@ func (st *store) connection(id int64) (integration.Connection, error) {
 	return c, err
 }
 
-// addConnection saves a new connection and returns it with its ID.
-func (st *store) addConnection(c integration.Connection) (integration.Connection, error) {
+// connectionSecret returns the identifier a connection's credential is
+// stored under ("" for none), or errNoConnection.
+func (st *store) connectionSecret(id int64) (string, error) {
+	var secretID string
+	err := st.db.QueryRow(`SELECT secret_id FROM integration_connections WHERE id = ?`, id).Scan(&secretID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errNoConnection
+	}
+	return secretID, err
+}
+
+// addConnection saves a new connection, whose credential is stored under
+// secretID, and returns it with its ID.
+func (st *store) addConnection(c integration.Connection, secretID string) (integration.Connection, error) {
 	c.CreatedAt = time.Now().UTC().Truncate(time.Microsecond) // as stored
 	if c.Scopes == nil {
 		c.Scopes = []string{}
 	}
-	res, err := st.db.Exec(`INSERT INTO integration_connections (provider, label, scopes, created_at) VALUES (?, ?, ?, ?)`,
-		c.Provider, c.Label, scopesJSON(c.Scopes), formatTime(c.CreatedAt))
+	res, err := st.db.Exec(`INSERT INTO integration_connections (provider, label, scopes, created_at, secret_id) VALUES (?, ?, ?, ?, ?)`,
+		c.Provider, c.Label, scopesJSON(c.Scopes), formatTime(c.CreatedAt), secretID)
 	if err != nil {
 		return c, err
 	}

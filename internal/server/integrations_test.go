@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/riggleg/mosso/internal/integration"
 )
@@ -91,9 +93,22 @@ func newIntegrationServer(t *testing.T) (*Server, *fakeVercel, *fakeProvider) {
 }
 
 type testIntegrations struct {
-	Providers   []integration.Info       `json:"providers"`
-	Connections []integration.Connection `json:"connections"`
-	Storage     string                   `json:"storage"`
+	Providers    []integration.Info       `json:"providers"`
+	Connections  []integration.Connection `json:"connections"`
+	Storage      string                   `json:"storage"`
+	StorageError string                   `json:"storage_error"`
+}
+
+// secretOf returns the name a connection's credential is stored under.
+func secretOf(t *testing.T, srv *Server, connection int64) string {
+	t.Helper()
+	srv.mu.Lock()
+	id, err := srv.store.connectionSecret(connection)
+	srv.mu.Unlock()
+	if err != nil || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(id) {
+		t.Fatalf("connection %d: secret ID %q, %v; want 32 random hex digits", connection, id, err)
+	}
+	return secretName(id)
 }
 
 func getIntegrations(t *testing.T, h http.Handler) testIntegrations {
@@ -287,7 +302,7 @@ func TestIntegrationConnections(t *testing.T) {
 
 	// The credential is in the secret store, under the connection's
 	// name, and nowhere in the database or the API.
-	if cred, err := secrets.Get(ctx, secretName(first.ID)); err != nil || cred.Reveal() != testCredential {
+	if cred, err := secrets.Get(ctx, secretOf(t, srv, first.ID)); err != nil || cred.Reveal() != testCredential {
 		t.Fatalf("stored credential: %v", err)
 	}
 	if body := do(t, h, http.MethodGet, "/integrations", "").Body.String(); strings.Contains(body, testToken) {
@@ -312,10 +327,11 @@ func TestIntegrationConnections(t *testing.T) {
 
 	// Revoking deletes the credential and the connection, and tells the
 	// service.
+	firstSecret := secretOf(t, srv, first.ID)
 	if out := mustStatus(t, h, http.MethodDelete, "/integrations/connections/"+sid(first.ID), "", http.StatusOK); strings.Contains(out, "warning") {
 		t.Fatalf("revoke: %s", out)
 	}
-	if _, err := secrets.Get(ctx, secretName(first.ID)); !errors.Is(err, integration.ErrNoSecret) {
+	if _, err := secrets.Get(ctx, firstSecret); !errors.Is(err, integration.ErrNoSecret) {
 		t.Fatalf("the credential is still stored after revoking: %v", err)
 	}
 	if !reflect.DeepEqual(p.revoked, []string{testCredential}) {
@@ -578,11 +594,12 @@ func TestAuthorize(t *testing.T) {
 
 	// A credential that went missing from the secret store is a denial
 	// that says what to do, not a crash.
-	if err := srv.secrets.Delete(context.Background(), secretName(conn.ID)); err != nil {
+	name := secretOf(t, srv, conn.ID)
+	if err := srv.secrets.Delete(context.Background(), name); err != nil {
 		t.Fatal(err)
 	}
 	wantDenied(t, srv, ws.Name, "issues:read", "connect the account again")
-	if err := srv.secrets.Set(context.Background(), secretName(conn.ID), testCredential); err != nil {
+	if err := srv.secrets.Set(context.Background(), name, testCredential); err != nil {
 		t.Fatal(err)
 	}
 	wantAllowed(t, srv, ws.Name, "issues:read", conn.ID)
@@ -610,8 +627,13 @@ func TestIntegrationsSurviveRestart(t *testing.T) {
 	fake.stdoutFor = fakeRepoSandbox()
 	dir := t.TempDir()
 	secretsDir := filepath.Join(dir, "secrets")
+	key := []byte("0123456789abcdef0123456789abcdef")
 	start := func() *Server {
-		srv := newServerOver(t, fake, api, dir, withIntegrations(t, p, integration.NewFileStore(secretsDir)))
+		secrets, err := integration.NewEncryptedFileStore(secretsDir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := newServerOver(t, fake, api, dir, withIntegrations(t, p, secrets))
 		withToken(srv, testClaudeToken, nil)
 		withGitHub(t, srv, &fakeGitHubAPI{})
 		return srv
@@ -623,8 +645,10 @@ func TestIntegrationsSurviveRestart(t *testing.T) {
 	ws := createSectionWorkspace(t, h, `{"section_id":`+sid(sec.ID)+`}`)
 	mustStatus(t, h, http.MethodPost, "/sections/"+sid(sec.ID)+"/integrations/"+sid(conn.ID), grantBody(t, "issues:read", "issues:write"), http.StatusOK)
 	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(conn.ID), grantBody(t, "issues:read"), http.StatusOK)
-	if fi, err := os.Stat(filepath.Join(secretsDir, secretName(conn.ID))); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("credential file: %v", err)
+	name := secretOf(t, srv, conn.ID)
+	b, err := os.ReadFile(filepath.Join(secretsDir, name))
+	if err != nil || strings.Contains(string(b), testToken) {
+		t.Fatalf("credential file: %v; in the clear: %t", err, err == nil)
 	}
 	if err := srv.Shutdown(context.Background()); err != nil {
 		t.Fatal(err)
@@ -632,6 +656,9 @@ func TestIntegrationsSurviveRestart(t *testing.T) {
 
 	srv = start()
 	h = srv.Handler()
+	if got := secretOf(t, srv, conn.ID); got != name {
+		t.Fatalf("the credential's name changed over the restart: %s, was %s", got, name)
+	}
 	if list := getIntegrations(t, h).Connections; len(list) != 1 || !reflect.DeepEqual(list[0], conn) {
 		t.Fatalf("connections after the restart = %+v, want %+v", list, conn)
 	}
@@ -725,4 +752,335 @@ func TestCredentialsStayOutOfSandbox(t *testing.T) {
 	if body := do(t, h, http.MethodGet, "/workspaces/"+ws.Name, "").Body.String(); strings.Contains(body, testToken) {
 		t.Fatal("the workspace's API response contains the credential")
 	}
+}
+
+// countingSecrets is a secret store that records what is stored in it,
+// and can hold up Set to test what happens meanwhile.
+type countingSecrets struct {
+	mu     sync.Mutex
+	stored map[string]integration.Credential
+	// inSet, if set, is sent to when a Set starts, which then waits for
+	// release to be closed.
+	inSet    chan struct{}
+	release  chan struct{}
+	notReady error
+}
+
+func newCountingSecrets() *countingSecrets {
+	return &countingSecrets{stored: map[string]integration.Credential{}}
+}
+
+func (c *countingSecrets) Describe() string { return "the test's secret store" }
+func (c *countingSecrets) Ready() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.notReady
+}
+
+func (c *countingSecrets) Get(_ context.Context, name string) (integration.Credential, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.notReady != nil {
+		return "", c.notReady
+	}
+	cred, ok := c.stored[name]
+	if !ok {
+		return "", integration.ErrNoSecret
+	}
+	return cred, nil
+}
+
+func (c *countingSecrets) Set(_ context.Context, name string, cred integration.Credential) error {
+	c.mu.Lock()
+	inSet, release, notReady := c.inSet, c.release, c.notReady
+	c.mu.Unlock()
+	if notReady != nil {
+		return notReady
+	}
+	if inSet != nil {
+		inSet <- struct{}{}
+		<-release
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stored[name] = cred
+	return nil
+}
+
+func (c *countingSecrets) Delete(_ context.Context, name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.stored, name)
+	return nil
+}
+
+func (c *countingSecrets) names() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for name := range c.stored {
+		out = append(out, name)
+	}
+	return out
+}
+
+// integrationsOnly returns a server with the fake provider over the
+// secret store and a new database: enough for connections.
+func integrationsOnly(t *testing.T, secrets integration.SecretStore) (*Server, *fakeProvider) {
+	t.Helper()
+	p := &fakeProvider{}
+	srv := New(nil)
+	withIntegrations(t, p, secrets)(srv)
+	if err := srv.Restore(context.Background(), filepath.Join(t.TempDir(), "mosso.db"), ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+	return srv, p
+}
+
+// TestRevokeDuringConnectLeavesNoCredential: a connection revoked while it
+// is still being made (its row is saved, its credential not yet stored)
+// is revoked after it is complete, so the credential is deleted with it
+// instead of being stored for a connection that no longer exists.
+func TestRevokeDuringConnectLeavesNoCredential(t *testing.T) {
+	secrets := newCountingSecrets()
+	secrets.inSet, secrets.release = make(chan struct{}), make(chan struct{})
+	srv, _ := integrationsOnly(t, secrets)
+	h := srv.Handler()
+
+	connected := make(chan int, 1)
+	go func() {
+		rec := do(t, h, http.MethodPost, "/integrations/connections", `{"provider":"tracker","fields":{"token":"`+testToken+`"}}`)
+		connected <- rec.Code
+	}()
+	<-secrets.inSet // the row is saved; the credential is about to be
+	list := getIntegrations(t, h).Connections
+	if len(list) != 1 {
+		t.Fatalf("connections while connecting = %+v", list)
+	}
+	revoked := make(chan int, 1)
+	go func() {
+		revoked <- do(t, h, http.MethodDelete, "/integrations/connections/"+sid(list[0].ID), "").Code
+	}()
+	// Authorizing waits too, rather than finding a connection without
+	// its credential.
+	authorized := make(chan error, 1)
+	go func() {
+		_, err := authorize(srv, "mosso-000000000000", "issues:read")
+		authorized <- err
+	}()
+	select {
+	case code := <-revoked:
+		t.Fatalf("the revocation finished (status %d) while the connection was still being made", code)
+	case err := <-authorized:
+		t.Fatalf("Authorize finished (%v) while the connection was still being made", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(secrets.release)
+	if code := <-connected; code != http.StatusCreated {
+		t.Fatalf("connect: status = %d", code)
+	}
+	if code := <-revoked; code != http.StatusOK {
+		t.Fatalf("revoke: status = %d", code)
+	}
+	if err := <-authorized; !errors.Is(err, integration.ErrDenied) {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if names := secrets.names(); len(names) != 0 {
+		t.Fatalf("credentials left without a connection: %v", names)
+	}
+	if list := getIntegrations(t, h).Connections; len(list) != 0 {
+		t.Fatalf("connections = %+v", list)
+	}
+}
+
+// TestConcurrentConnectAndRevoke: whatever order connections are made and
+// revoked in, each stored credential belongs to exactly one connection.
+func TestConcurrentConnectAndRevoke(t *testing.T) {
+	secrets := newCountingSecrets()
+	srv, _ := integrationsOnly(t, secrets)
+	h := srv.Handler()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := do(t, h, http.MethodPost, "/integrations/connections", `{"provider":"tracker","fields":{"token":"`+testToken+`"}}`)
+			var conn integration.Connection
+			if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &conn) != nil {
+				t.Errorf("connect: status = %d: %s", rec.Code, rec.Body)
+				return
+			}
+			// Two revocations of the same connection, and of half of them.
+			if i%2 == 0 {
+				var both sync.WaitGroup
+				for j := 0; j < 2; j++ {
+					both.Add(1)
+					go func() {
+						defer both.Done()
+						if code := do(t, h, http.MethodDelete, "/integrations/connections/"+sid(conn.ID), "").Code; code != http.StatusOK && code != http.StatusNotFound {
+							t.Errorf("revoke: status = %d", code)
+						}
+					}()
+				}
+				both.Wait()
+			}
+		}()
+	}
+	wg.Wait()
+	left := getIntegrations(t, h).Connections
+	want := map[string]bool{}
+	for _, conn := range left {
+		want[secretOf(t, srv, conn.ID)] = true
+	}
+	names := secrets.names()
+	if len(left) != 4 || len(want) != 4 || len(names) != 4 {
+		t.Fatalf("%d connections with %d distinct credentials, %d credentials stored; want 4 of each", len(left), len(want), len(names))
+	}
+	for _, name := range names {
+		if !want[name] {
+			t.Fatalf("the credential %s belongs to no connection", name)
+		}
+	}
+}
+
+// TestCredentialsOfTwoDatabasesDoNotCollide: two Mossos with their own
+// databases and one secret store (two installations of one macOS user
+// share the Keychain) give their connections the same row IDs, but store
+// their credentials under names of their own.
+func TestCredentialsOfTwoDatabasesDoNotCollide(t *testing.T) {
+	secrets := newCountingSecrets()
+	a, _ := integrationsOnly(t, secrets)
+	b, _ := integrationsOnly(t, secrets)
+	connA := connectTracker(t, a.Handler())
+	rec := do(t, b.Handler(), http.MethodPost, "/integrations/connections", `{"provider":"tracker","fields":{"token":"tracker-token-of-the-other-one"}}`)
+	var connB integration.Connection
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &connB) != nil {
+		t.Fatalf("connect: status = %d: %s", rec.Code, rec.Body)
+	}
+	if connA.ID != connB.ID {
+		t.Fatalf("the test needs the same row ID in both databases: %d and %d", connA.ID, connB.ID)
+	}
+	nameA, nameB := secretOf(t, a, connA.ID), secretOf(t, b, connB.ID)
+	if nameA == nameB {
+		t.Fatalf("both databases store their credential as %s", nameA)
+	}
+	ctx := context.Background()
+	if cred, _ := secrets.Get(ctx, nameA); cred.Reveal() != testCredential {
+		t.Fatal("the first database's credential was overwritten")
+	}
+	// Revoking in one leaves the other's credential alone.
+	mustStatus(t, b.Handler(), http.MethodDelete, "/integrations/connections/"+sid(connB.ID), "", http.StatusOK)
+	if cred, err := secrets.Get(ctx, nameA); err != nil || cred.Reveal() != testCredential {
+		t.Fatalf("revoking in one database deleted the other's credential: %v", err)
+	}
+	if _, err := secrets.Get(ctx, nameB); !errors.Is(err, integration.ErrNoSecret) {
+		t.Fatalf("the revoked credential is still stored: %v", err)
+	}
+}
+
+// TestNoPlaintextFallback: without an encryption key nothing is
+// connected, the provider is not even asked, and Settings is told why;
+// what is already connected cannot be used but can still be revoked.
+func TestNoPlaintextFallback(t *testing.T) {
+	secrets := newCountingSecrets()
+	srv, p := integrationsOnly(t, secrets)
+	h := srv.Handler()
+	conn := connectTracker(t, h)
+	name := secretOf(t, srv, conn.ID)
+
+	secrets.mu.Lock()
+	secrets.notReady = integration.ErrNoKey
+	secrets.mu.Unlock()
+	before := len(p.connects)
+	out := mustStatus(t, h, http.MethodPost, "/integrations/connections", `{"provider":"tracker","fields":{"token":"`+testToken+`"}}`, http.StatusServiceUnavailable)
+	if !strings.Contains(out, integration.EnvSecretsKey) || strings.Contains(out, testToken) {
+		t.Fatalf("connect without a key: %s", out)
+	}
+	if len(p.connects) != before {
+		t.Fatal("the provider was given a credential that could not be stored")
+	}
+	got := getIntegrations(t, h)
+	if !strings.Contains(got.StorageError, integration.EnvSecretsKey) || len(got.Connections) != 1 {
+		t.Fatalf("integrations without a key = %+v", got)
+	}
+	mustStatus(t, h, http.MethodDelete, "/integrations/connections/"+sid(conn.ID), "", http.StatusOK)
+	if _, ok := secrets.stored[name]; ok {
+		t.Fatal("revoking without a key left the credential stored")
+	}
+}
+
+// TestUnreadableCredentialIsRefused: a credential stored under another
+// key is refused with what to do about it, never used or shown.
+func TestUnreadableCredentialIsRefused(t *testing.T) {
+	fake, api := newFakeVercel(t)
+	fake.stdoutFor = fakeRepoSandbox()
+	dir := t.TempDir()
+	start := func(key string) *Server {
+		secrets, err := integration.NewEncryptedFileStore(filepath.Join(dir, "secrets"), []byte(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := newServerOver(t, fake, api, dir, withIntegrations(t, &fakeProvider{}, secrets))
+		withToken(srv, testClaudeToken, nil)
+		withGitHub(t, srv, &fakeGitHubAPI{})
+		return srv
+	}
+	srv := start("0123456789abcdef0123456789abcdef")
+	h := srv.Handler()
+	conn := connectTracker(t, h)
+	ws := createSectionWorkspace(t, h, `{"repo":"octo/widgets"}`)
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(conn.ID), grantBody(t, "issues:read"), http.StatusOK)
+	wantAllowed(t, srv, ws.Name, "issues:read", conn.ID)
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	srv = start("another-key-another-key-another!")
+	wantDenied(t, srv, ws.Name, "issues:read", "cannot be decrypted")
+	// It can still be revoked.
+	mustStatus(t, srv.Handler(), http.MethodDelete, "/integrations/connections/"+sid(conn.ID), "", http.StatusOK)
+	if entries, _ := os.ReadDir(filepath.Join(dir, "secrets")); len(entries) != 0 {
+		t.Fatalf("credential files left after revoking: %v", entries)
+	}
+}
+
+// TestConnectionsFromBeforeSecretIDs: a connection saved before
+// credentials had identifiers of their own has no credential that can be
+// found: it is refused, not looked up under its row ID, and can be
+// revoked.
+func TestConnectionsFromBeforeSecretIDs(t *testing.T) {
+	released := migrations
+	defer func() { migrations = released }()
+	path := filepath.Join(t.TempDir(), "mosso.db")
+	migrations = released[:5]
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO integration_connections (provider, label, scopes, created_at) VALUES ('tracker', 'old', '["issues:read"]', '2026-05-01T12:00:00.000000Z');
+		INSERT INTO workspaces (id, repo, base, branch, sandbox_id, status, state, created_at, updated_at)
+		VALUES ('mosso-0123456789ab', 'octo/widgets', 'main', 'mosso/x', 'mosso-0123456789ab', 'stopped', '{}', '2026-05-01T12:00:00.000000Z', '2026-05-01T12:00:00.000000Z');
+		INSERT INTO integration_grants (connection_id, workspace_id, enabled, scopes, updated_at) VALUES (1, 'mosso-0123456789ab', 1, '["issues:read"]', '2026-05-01T12:00:00.000000Z')`); err != nil {
+		t.Fatal(err)
+	}
+	st.close()
+
+	migrations = released
+	secrets := newCountingSecrets()
+	// What the old naming would have found.
+	secrets.stored["integration-1"] = "someone-elses"
+	srv := New(nil)
+	withIntegrations(t, &fakeProvider{}, secrets)(srv)
+	if err := srv.Restore(context.Background(), path, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+	wantDenied(t, srv, "mosso-0123456789ab", "issues:read", "connect the account again")
+	mustStatus(t, srv.Handler(), http.MethodDelete, "/integrations/connections/1", "", http.StatusOK)
+	if _, ok := secrets.stored["integration-1"]; !ok {
+		t.Fatal("revoking deleted a credential named after the row ID, which is not this connection's")
+	}
+	// New connections in the migrated database get identifiers.
+	secretOf(t, srv, connectTracker(t, srv.Handler()).ID)
 }

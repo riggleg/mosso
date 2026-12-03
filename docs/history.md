@@ -163,7 +163,8 @@ CREATE TABLE integration_connections ( -- migration 5
     provider   TEXT NOT NULL,
     label      TEXT NOT NULL,          -- the account, for the user
     scopes     TEXT NOT NULL,          -- JSON array
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    secret_id  TEXT NOT NULL DEFAULT '' -- migration 6: the random identifier its credential is stored under; unique
 );
 CREATE TABLE integration_grants (      -- migration 5; for a section or for a workspace
     connection_id INTEGER NOT NULL REFERENCES integration_connections (id) ON DELETE CASCADE,

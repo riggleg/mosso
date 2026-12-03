@@ -79,6 +79,12 @@ var migrations = []string{
 	);
 	CREATE UNIQUE INDEX integration_grants_section ON integration_grants (connection_id, section_id) WHERE section_id IS NOT NULL;
 	CREATE UNIQUE INDEX integration_grants_workspace ON integration_grants (connection_id, workspace_id) WHERE workspace_id IS NOT NULL;`,
+	// 6: each connection's credential is stored under a random identifier
+	// of its own, not its row ID, which another database on the same
+	// machine (sharing the Keychain, say) would have too. A connection
+	// from before has none, and so no credential that can be found.
+	`ALTER TABLE integration_connections ADD COLUMN secret_id TEXT NOT NULL DEFAULT ''; -- 32 hex digits, random; names the credential in the secret store
+	CREATE UNIQUE INDEX integration_connections_secret ON integration_connections (secret_id) WHERE secret_id <> '';`,
 }
 
 // migrate applies the migrations the database has not seen yet, each in

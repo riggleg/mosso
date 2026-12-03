@@ -338,6 +338,11 @@ function scopeBoxes(p, ids, checked) {
 function renderIntegrationSettings() {
   const data = state.integrations || { providers: [], connections: [], storage: "" };
   $("integrations-storage").textContent = data.storage ? `Mosso keeps credentials in ${data.storage}, on the machine it runs on, not in its database.` : "";
+  // Without somewhere safe to keep credentials nothing can be connected:
+  // say why instead of offering forms that fail.
+  const locked = $("integrations-locked");
+  locked.textContent = data.storage_error ? `Accounts cannot be connected or used: ${data.storage_error}. Connected accounts can still be revoked.` : "";
+  locked.classList.toggle("hidden", !data.storage_error);
   $("connections").replaceChildren(
     ...data.connections.map((c) => {
       const p = providerOf(c);
@@ -352,7 +357,7 @@ function renderIntegrationSettings() {
     }),
   );
   if (!data.connections.length) $("connections").append(h("li", { class: "muted", text: "No accounts are connected." }));
-  $("integration-providers").replaceChildren(...data.providers.map(providerForm));
+  $("integration-providers").replaceChildren(...(data.storage_error ? [] : data.providers.map(providerForm)));
   if (!data.providers.length) {
     $("integration-providers").append(h("p", { class: "muted small-text", text: "This version of Mosso has no integration providers yet, so there is nothing to connect. GitHub, Claude and Vercel are configured separately (see the sidebar)." }));
   }

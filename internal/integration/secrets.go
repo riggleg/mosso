@@ -2,12 +2,16 @@ package integration
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 
 	"github.com/riggleg/mosso/internal/keychain"
@@ -26,10 +30,18 @@ type SecretStore interface {
 	Delete(ctx context.Context, name string) error
 	// Describe says where the credentials are kept, for the user.
 	Describe() string
+	// Ready returns nil if credentials can be stored and read, or the
+	// reason they cannot (for the user: what to configure). Delete works
+	// either way.
+	Ready() error
 }
 
 // ErrNoSecret means no credential is stored under a name.
 var ErrNoSecret = errors.New("no stored credential")
+
+// ErrUnreadable means a stored credential cannot be decrypted: it was
+// written under another key, or it was modified.
+var ErrUnreadable = errors.New("the stored credential cannot be decrypted: it was stored under a different encryption key, or it was changed")
 
 // MaxCredentialBytes bounds a credential.
 const MaxCredentialBytes = 16 << 10
@@ -48,19 +60,73 @@ func checkSecret(name string, cred *Credential) error {
 	return nil
 }
 
+// The encryption key of the credential files, where there is no Keychain.
+// Mosso never creates or saves it: whoever runs Mosso supplies it, from a
+// secrets manager, a systemd credential, a container secret or the like.
+const (
+	// EnvSecretsKey holds the key itself: 32 random bytes in base64, for
+	// example from `openssl rand -base64 32`.
+	EnvSecretsKey = "MOSSO_SECRETS_KEY"
+	// EnvSecretsKeyFile names a file that holds the key in the same form.
+	EnvSecretsKeyFile = "MOSSO_SECRETS_KEY_FILE"
+)
+
+// ErrNoKey means no encryption key is configured, so credentials can
+// neither be stored nor read.
+var ErrNoKey = errors.New("no encryption key for credentials is configured: set " + EnvSecretsKey + " (or " + EnvSecretsKeyFile +
+	") to 32 random bytes in base64, kept outside Mosso's data directory, and restart Mosso")
+
+// KeyFromEnv reads the encryption key from the environment. It returns
+// ErrNoKey if none is configured, and another error if what is configured
+// is not a key; the error never contains the value.
+func KeyFromEnv() ([]byte, error) {
+	v, file := os.Getenv(EnvSecretsKey), os.Getenv(EnvSecretsKeyFile)
+	switch {
+	case v != "" && file != "":
+		return nil, fmt.Errorf("set %s or %s, not both", EnvSecretsKey, EnvSecretsKeyFile)
+	case file != "":
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("read the encryption key for credentials (%s): %w", EnvSecretsKeyFile, err)
+		}
+		v = string(b)
+	case v == "":
+		return nil, ErrNoKey
+	}
+	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(v))
+	if err != nil || len(key) != keyBytes {
+		return nil, fmt.Errorf("the encryption key for credentials (%s or %s) must be %d random bytes in base64, for example from `openssl rand -base64 %d`",
+			EnvSecretsKey, EnvSecretsKeyFile, keyBytes, keyBytes)
+	}
+	return key, nil
+}
+
 // DefaultSecretStore is where a Mosso server keeps credentials: the macOS
-// login Keychain where there is one, otherwise files only their owner can
-// read in dataDir/secrets (see NewFileStore).
+// login Keychain where there is one, otherwise encrypted files in
+// dataDir/secrets under the key from the environment (see
+// NewEncryptedFileStore). Without a usable key the store it returns is
+// not Ready: nothing is ever stored unencrypted instead.
 func DefaultSecretStore(dataDir string) SecretStore {
 	if keychain.Available() {
 		return keychainStore{}
 	}
-	return NewFileStore(filepath.Join(dataDir, "secrets"))
+	dir := filepath.Join(dataDir, "secrets")
+	key, err := KeyFromEnv()
+	if err != nil {
+		return &fileStore{dir: dir, keyErr: err}
+	}
+	s, err := NewEncryptedFileStore(dir, key)
+	if err != nil {
+		return &fileStore{dir: dir, keyErr: err}
+	}
+	return s
 }
 
 // keychainStore keeps each credential as a generic password of the
 // "mosso" service in the login Keychain, which encrypts it at rest.
 type keychainStore struct{}
+
+func (keychainStore) Ready() error { return nil }
 
 func (keychainStore) Describe() string {
 	return "the macOS Keychain (service " + keychain.Service + ")"
@@ -101,34 +167,97 @@ func (keychainStore) Delete(ctx context.Context, name string) error {
 	return keychain.Delete(ctx, name)
 }
 
-// NewFileStore keeps each credential in a file in dir. The directory and
-// the files are readable by their owner only (0700 and 0600), like Mosso's
-// database; the files are not encrypted, so the directory must be on the
-// Mosso host's own disk or a private volume.
-func NewFileStore(dir string) SecretStore { return fileStore{dir} }
+const (
+	// keyBytes is the size of the encryption key: AES-256.
+	keyBytes = 32
+	// fileMagic starts every credential file and names its format:
+	// the magic, a random nonce, then the AES-256-GCM ciphertext and tag.
+	fileMagic = "mosso-secret-v1\n"
+)
 
-type fileStore struct{ dir string }
+// NewEncryptedFileStore keeps each credential in a file in dir, encrypted
+// and authenticated with AES-256-GCM under key (32 bytes), with a fresh
+// random nonce for every write. The credential's name is authenticated
+// with it, so a file renamed or copied over another's is rejected like a
+// modified one. The files and the directory are also readable by their
+// owner only (0600 and 0700).
+//
+// The key is not kept in dir: without it the files are useless, and with a
+// different key they are rejected, never misread.
+func NewEncryptedFileStore(dir string, key []byte) (SecretStore, error) {
+	if len(key) != keyBytes {
+		return nil, fmt.Errorf("the encryption key for credentials must be %d bytes", keyBytes)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return &fileStore{dir: dir, aead: aead}, nil
+}
 
-func (s fileStore) Describe() string { return "files only your user can read, in " + s.dir }
+// fileStore is the encrypted file store. Without a key (aead nil) it
+// stores and reads nothing, and says why (keyErr); deleting still works,
+// so a connection can be revoked even when its key is lost.
+type fileStore struct {
+	dir    string
+	aead   cipher.AEAD
+	keyErr error
+}
 
-func (s fileStore) Get(_ context.Context, name string) (Credential, error) {
+func (s *fileStore) Describe() string {
+	return "files encrypted with AES-256-GCM, under the key Mosso is started with, in " + s.dir
+}
+
+func (s *fileStore) Ready() error {
+	if s.aead == nil {
+		return s.keyErr
+	}
+	return nil
+}
+
+func (s *fileStore) Get(_ context.Context, name string) (Credential, error) {
 	if err := checkSecret(name, nil); err != nil {
 		return "", err
 	}
+	if err := s.Ready(); err != nil {
+		return "", err
+	}
 	b, err := os.ReadFile(filepath.Join(s.dir, name))
-	if errors.Is(err, os.ErrNotExist) || (err == nil && len(b) == 0) {
+	if errors.Is(err, os.ErrNotExist) {
 		return "", ErrNoSecret
 	}
 	if err != nil {
 		return "", fmt.Errorf("read the stored credential: %w", err)
 	}
-	return Credential(b), nil
+	nonce := s.aead.NonceSize()
+	if len(b) < len(fileMagic)+nonce || string(b[:len(fileMagic)]) != fileMagic {
+		return "", ErrUnreadable
+	}
+	b = b[len(fileMagic):]
+	plain, err := s.aead.Open(nil, b[:nonce], b[nonce:], []byte(name))
+	if err != nil || len(plain) == 0 {
+		return "", ErrUnreadable
+	}
+	return Credential(plain), nil
 }
 
-func (s fileStore) Set(_ context.Context, name string, cred Credential) error {
+func (s *fileStore) Set(_ context.Context, name string, cred Credential) error {
 	if err := checkSecret(name, &cred); err != nil {
 		return err
 	}
+	if err := s.Ready(); err != nil {
+		return err
+	}
+	nonce := make([]byte, s.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return fmt.Errorf("store the credential: %w", err)
+	}
+	out := append([]byte(fileMagic), nonce...)
+	out = s.aead.Seal(out, nonce, []byte(cred.Reveal()), []byte(name))
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return fmt.Errorf("store the credential: %w", err)
 	}
@@ -138,7 +267,7 @@ func (s fileStore) Set(_ context.Context, name string, cred Credential) error {
 	if err != nil {
 		return fmt.Errorf("store the credential: %w", err)
 	}
-	_, err = f.WriteString(cred.Reveal())
+	_, err = f.Write(out)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -152,7 +281,7 @@ func (s fileStore) Set(_ context.Context, name string, cred Credential) error {
 	return nil
 }
 
-func (s fileStore) Delete(_ context.Context, name string) error {
+func (s *fileStore) Delete(_ context.Context, name string) error {
 	if err := checkSecret(name, nil); err != nil {
 		return err
 	}
@@ -172,6 +301,7 @@ type memoryStore struct {
 }
 
 func (*memoryStore) Describe() string { return "memory, until Mosso stops" }
+func (*memoryStore) Ready() error     { return nil }
 
 func (s *memoryStore) Get(_ context.Context, name string) (Credential, error) {
 	s.mu.Lock()

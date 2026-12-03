@@ -60,7 +60,11 @@ func Resolve(connectionScopes []string, section, workspace *Grant) Access {
 
 // Request asks for a connection's credential, for one use.
 type Request struct {
-	// Workspace is the ID of the workspace the request is made for.
+	// Workspace is the ID of the workspace the request is made for. It
+	// must come from the authenticated session the action arrived on (the
+	// sandbox Mosso claimed the agent's tool call from), never from the
+	// action's arguments or anything else the agent or the repository
+	// can write: whoever chooses it chooses whose access is used.
 	Workspace string
 	// Provider is the provider's ID.
 	Provider string
@@ -89,6 +93,12 @@ type Authorization struct {
 // enforces the grants, the scopes and revocation. Mosso's server
 // implements it; providers receive it and must not read credentials any
 // other way.
+//
+// It answers whether a workspace may use an account for a kind of action.
+// Which resources of the account the workspace may touch (a project, a
+// channel, a folder) is for the provider to check before it acts: a scope
+// is not a resource, and the account usually reaches more than the
+// workspace should. See "Writing a provider" in docs/integrations.md.
 type Authorizer interface {
 	// Authorize returns the credential if the workspace has the scope on
 	// a connection of the provider. Otherwise it returns an error that

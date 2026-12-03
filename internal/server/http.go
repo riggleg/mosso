@@ -77,6 +77,12 @@ type Server struct {
 	// machine. Restore sets it unless it is set already (tests); guarded
 	// by mu.
 	secrets integration.SecretStore
+	// connMu orders what happens to integration connections: connecting
+	// and revoking hold it from the first change to the last (the
+	// database row and the stored credential), and Authorize holds it for
+	// reading, so none of them sees or leaves a connection half made or
+	// half revoked. Lock it before mu, never after.
+	connMu sync.RWMutex
 
 	// ctx is cancelled by Shutdown; background work (Claude turns,
 	// workspace setup) derives from it instead of from a request.

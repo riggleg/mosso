@@ -1,7 +1,9 @@
 package integration
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/riggleg/mosso/internal/keychain"
 )
 
 type testProvider struct{ info Info }
@@ -145,10 +149,24 @@ func TestCredentialDoesNotLeak(t *testing.T) {
 	}
 }
 
+var testKey = []byte("0123456789abcdef0123456789abcdef")
+
+func encryptedStore(t *testing.T, dir string, key []byte) SecretStore {
+	t.Helper()
+	s, err := NewEncryptedFileStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func TestSecretStores(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "secrets")
-	for name, s := range map[string]SecretStore{"file": NewFileStore(dir), "memory": NewMemoryStore()} {
+	for name, s := range map[string]SecretStore{"file": encryptedStore(t, dir, testKey), "memory": NewMemoryStore()} {
 		ctx := context.Background()
+		if err := s.Ready(); err != nil {
+			t.Fatalf("%s: not ready: %v", name, err)
+		}
 		if _, err := s.Get(ctx, "integration-1"); !errors.Is(err, ErrNoSecret) {
 			t.Fatalf("%s: missing secret: err = %v", name, err)
 		}
@@ -192,11 +210,11 @@ func TestSecretStores(t *testing.T) {
 	}
 }
 
-// TestFileStoreIsPrivate: credentials are files only their owner can
-// read, and names cannot reach outside the directory.
+// TestFileStoreIsPrivate: credential files are readable by their owner
+// only, and names cannot reach outside the directory.
 func TestFileStoreIsPrivate(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "secrets")
-	s := NewFileStore(dir)
+	s := encryptedStore(t, dir, testKey)
 	ctx := context.Background()
 	if err := s.Set(ctx, "integration-1", "tok"); err != nil {
 		t.Fatal(err)
@@ -221,4 +239,172 @@ func TestFileStoreIsPrivate(t *testing.T) {
 			t.Errorf("Delete accepted the name %q", name)
 		}
 	}
+}
+
+// TestFileStoreEncrypts: credential files are encrypted and
+// authenticated. Nothing of the credential is on disk in the clear, and a
+// file that was changed, moved to another name, written by another key or
+// not written by Mosso at all is rejected rather than misread.
+func TestFileStoreEncrypts(t *testing.T) {
+	dir := t.TempDir()
+	s := encryptedStore(t, dir, testKey)
+	ctx := context.Background()
+	const secret = "s3cret-credential-value"
+	read := func(name string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	if err := s.Set(ctx, "integration-a", secret); err != nil {
+		t.Fatal(err)
+	}
+	first := read("integration-a")
+	if bytes.Contains(first, []byte(secret)) || bytes.Contains(first, []byte("s3cret")) {
+		t.Fatal("the credential is on disk in the clear")
+	}
+	// A fresh nonce every time: the same credential never encrypts to
+	// the same bytes.
+	if err := s.Set(ctx, "integration-a", secret); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(first, read("integration-a")) {
+		t.Fatal("two writes of a credential produced the same file: the nonce is reused")
+	}
+
+	// Another key.
+	other := encryptedStore(t, dir, []byte("another-key-another-key-another!"))
+	if _, err := other.Get(ctx, "integration-a"); !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("read with another key: %v", err)
+	}
+	// Every byte matters: flip one anywhere and the file is rejected.
+	good := read("integration-a")
+	for _, i := range []int{0, len(fileMagic), len(fileMagic) + 12, len(good) - 1} {
+		bad := bytes.Clone(good)
+		bad[i] ^= 1
+		if err := os.WriteFile(filepath.Join(dir, "integration-a"), bad, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Get(ctx, "integration-a"); !errors.Is(err, ErrUnreadable) {
+			t.Fatalf("byte %d changed: got %q, %v", i, got.Reveal(), err)
+		}
+	}
+	// A valid file under another credential's name.
+	if err := os.WriteFile(filepath.Join(dir, "integration-b"), good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(ctx, "integration-b"); !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("a file moved to another name: %v", err)
+	}
+	// Plaintext, truncated and empty files, such as an unencrypted store
+	// would have left.
+	for _, content := range []string{secret, fileMagic, fileMagic + "short", ""} {
+		if err := os.WriteFile(filepath.Join(dir, "integration-c"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Get(ctx, "integration-c"); !errors.Is(err, ErrUnreadable) {
+			t.Fatalf("file %q: got %q, %v", content, got.Reveal(), err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "integration-a"), good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Get(ctx, "integration-a"); err != nil || got != secret {
+		t.Fatalf("the unchanged file: %v", err)
+	}
+	for _, key := range [][]byte{nil, []byte("short"), bytes.Repeat([]byte("k"), 33)} {
+		if _, err := NewEncryptedFileStore(dir, key); err == nil {
+			t.Errorf("a %d-byte key was accepted", len(key))
+		}
+	}
+}
+
+// TestNoKeyNoStorage: without a key, or with one that is not a key, the
+// default store on a system without a Keychain stores and reads nothing
+// (there is no unencrypted fallback) and says what to configure; deleting
+// still works.
+func TestNoKeyNoStorage(t *testing.T) {
+	if keychain.Available() {
+		t.Skip("this system keeps credentials in the Keychain")
+	}
+	ctx := context.Background()
+	data := t.TempDir()
+	valid := base64.StdEncoding.EncodeToString(testKey)
+	keyFile := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyFile, []byte(valid+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A credential stored while there was a key.
+	t.Setenv(EnvSecretsKey, valid)
+	t.Setenv(EnvSecretsKeyFile, "")
+	s := DefaultSecretStore(data)
+	if err := s.Ready(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "integration-1", "tok"); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, env := range map[string][2]string{
+		"no key":         {"", ""},
+		"not base64":     {"not base64 at all!", ""},
+		"too short":      {base64.StdEncoding.EncodeToString([]byte("sixteen byte key")), ""},
+		"both":           {valid, keyFile},
+		"missing file":   {"", filepath.Join(data, "nope")},
+		"a passphrase":   {"correct horse battery staple", ""},
+		"file, bad key":  {"", writeFile(t, "c2hvcnQ=")},
+		"file, no key":   {"", writeFile(t, "")},
+		"file, raw key":  {"", writeFile(t, string(testKey))},
+		"key with space": {"  ", ""},
+	} {
+		t.Setenv(EnvSecretsKey, env[0])
+		t.Setenv(EnvSecretsKeyFile, env[1])
+		s := DefaultSecretStore(data)
+		err := s.Ready()
+		if err == nil {
+			t.Fatalf("%s: the store is ready", name)
+		}
+		if name == "no key" && !errors.Is(err, ErrNoKey) {
+			t.Fatalf("no key: err = %v", err)
+		}
+		if !strings.Contains(err.Error(), EnvSecretsKey) || (env[0] != "" && strings.TrimSpace(env[0]) != "" && strings.Contains(err.Error(), env[0])) {
+			t.Fatalf("%s: err = %v; want one that names %s and not the value", name, err, EnvSecretsKey)
+		}
+		if err := s.Set(ctx, "integration-2", "tok"); err == nil {
+			t.Fatalf("%s: stored a credential", name)
+		}
+		if _, err := s.Get(ctx, "integration-1"); err == nil || errors.Is(err, ErrNoSecret) {
+			t.Fatalf("%s: read a credential: %v", name, err)
+		}
+		if _, err := os.Stat(filepath.Join(data, "secrets", "integration-2")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: a credential file was written: %v", name, err)
+		}
+	}
+
+	// The key from a file works like the one from the environment.
+	t.Setenv(EnvSecretsKey, "")
+	t.Setenv(EnvSecretsKeyFile, keyFile)
+	s = DefaultSecretStore(data)
+	if got, err := s.Get(ctx, "integration-1"); err != nil || got != "tok" {
+		t.Fatalf("with the key file: %v", err)
+	}
+	// And without a key, what is stored can still be deleted.
+	t.Setenv(EnvSecretsKeyFile, "")
+	if err := DefaultSecretStore(data).Delete(ctx, "integration-1"); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(data, "secrets")); len(entries) != 0 {
+		t.Fatalf("files left: %v", entries)
+	}
+}
+
+func writeFile(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
