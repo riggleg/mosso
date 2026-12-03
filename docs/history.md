@@ -175,6 +175,25 @@ CREATE TABLE integration_grants (      -- migration 5; for a section or for a wo
     updated_at    TEXT NOT NULL,
     CHECK ((section_id IS NULL) <> (workspace_id IS NULL))
 );
+CREATE TABLE integration_resources (   -- migration 7; what the user selected for a connection
+    connection_id INTEGER NOT NULL REFERENCES integration_connections (id) ON DELETE CASCADE,
+    resource_id   TEXT NOT NULL,       -- the service's ID (a Google Drive file ID)
+    name          TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT '',
+    url           TEXT NOT NULL DEFAULT '',
+    access        TEXT NOT NULL CHECK (access IN ('read', 'write')),
+    added_at      TEXT NOT NULL,
+    PRIMARY KEY (connection_id, resource_id)
+);
+CREATE TABLE integration_grant_resources ( -- migration 8; which selected resources a grant gives; none without rows
+    connection_id INTEGER NOT NULL,
+    section_id    INTEGER REFERENCES sections (id) ON DELETE CASCADE,
+    workspace_id  TEXT REFERENCES workspaces (id) ON DELETE CASCADE,
+    resource_id   TEXT NOT NULL,
+    access        TEXT NOT NULL CHECK (access IN ('read', 'write')),
+    CHECK ((section_id IS NULL) <> (workspace_id IS NULL)),
+    FOREIGN KEY (connection_id, resource_id) REFERENCES integration_resources (connection_id, resource_id) ON DELETE CASCADE
+);
 ```
 
 `model`, `image`, `setup_script` and `instructions` are set when the
@@ -186,7 +205,8 @@ sandbox image and setup script for new workspaces, and the default
 section. `sections` holds the sections new workspaces start from. See
 [models.md](models.md), [sandbox-environment.md](sandbox-environment.md)
 and [sections.md](sections.md). The `integration_*` tables hold the
-connected external accounts and where each is enabled, but not their
+connected external accounts, where each is enabled and the files selected
+for each, but not their
 credentials, which are in the host's secret store; see
 [integrations.md](integrations.md).
 

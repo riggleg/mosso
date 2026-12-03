@@ -97,6 +97,10 @@ func TestResolve(t *testing.T) {
 		if tc.want.Scopes == nil {
 			tc.want.Scopes = []string{}
 		}
+		if got.Resources == nil || len(got.Resources) != 0 {
+			t.Errorf("%s: Resources = %#v; a grant that names none gives none, as []", tc.name, got.Resources)
+		}
+		tc.want.Resources = []ResourceGrant{}
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: got %+v, want %+v", tc.name, got, tc.want)
 		}
@@ -407,4 +411,133 @@ func writeFile(t *testing.T, content string) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// TestRegistryChecksOptionalInterfaces: a provider that says it connects
+// with OAuth, or limits connections to selected resources, must be able to.
+func TestRegistryChecksOptionalInterfaces(t *testing.T) {
+	info := Info{ID: "drive", Name: "Drive", Scopes: []Scope{{ID: "files:read", Name: "Read"}}}
+	for _, bad := range []Info{
+		{ID: info.ID, Name: info.Name, Scopes: info.Scopes, OAuth: true},
+		{ID: info.ID, Name: info.Name, Scopes: info.Scopes, Resources: true},
+	} {
+		var r Registry
+		if err := r.Register(testProvider{bad}); err == nil {
+			t.Fatalf("registered %+v, which is neither an OAuthProvider nor a ResourceProvider", bad)
+		}
+	}
+}
+
+// TestAuthorizationResource: only the resources selected for the
+// connection pass, and only those marked read/write for writing.
+func TestAuthorizationResource(t *testing.T) {
+	a := &Authorization{
+		Connection: Connection{ID: 3, Provider: "drive", Label: "ada@example.com"},
+		Resources: []Resource{
+			{ID: "sheet-1", Name: "Budget", Access: AccessRead},
+			{ID: "sheet-2", Name: "Plan", Access: AccessWrite},
+			{ID: "sheet-3", Name: "Odd", Access: "admin"},
+		},
+	}
+	for _, c := range []struct {
+		id    string
+		write bool
+		ok    bool
+	}{
+		{"sheet-1", false, true}, {"sheet-1", true, false},
+		{"sheet-2", false, true}, {"sheet-2", true, true},
+		{"sheet-3", false, false}, {"sheet-3", true, false},
+		{"sheet-4", false, false}, {"", false, false}, {"SHEET-1", false, false}, {"sheet-1 ", false, false},
+	} {
+		r, err := a.Resource(c.id, c.write)
+		if (err == nil) != c.ok || (err != nil && !errors.Is(err, ErrDenied)) || (err == nil && r.ID != c.id) {
+			t.Errorf("Resource(%q, write=%t) = %+v, %v; want ok=%t", c.id, c.write, r, err, c.ok)
+		}
+	}
+	if _, err := (&Authorization{}).Resource("sheet-1", false); !errors.Is(err, ErrDenied) {
+		t.Fatalf("a connection with nothing selected: %v", err)
+	}
+	for id, want := range map[string]bool{"1AbC_d-9": true, "": false, "a/b": false, "a b": false, "a\nb": false, strings.Repeat("a", 257): false} {
+		if ValidResourceID(id) != want {
+			t.Errorf("ValidResourceID(%q) = %t", id, !want)
+		}
+	}
+}
+
+// TestSelectNamesTheChoices: with several connections the refusal says
+// which, so the agent can name one.
+func TestSelectNamesTheChoices(t *testing.T) {
+	on := Access{Enabled: true, Scopes: []string{"files:read"}}
+	_, err := Select([]Candidate{
+		{Connection: Connection{ID: 3, Label: "ada@example.com"}, Access: on},
+		{Connection: Connection{ID: 5, Label: "work@example.com"}, Access: on},
+	}, Request{Provider: "drive", Scope: "files:read"})
+	if !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "3 (ada@example.com), 5 (work@example.com)") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// TestGrantResources: a grant gives the resources it names, and only
+// while it is the one that decides and is enabled; what they amount to
+// never exceeds the connection's selection.
+func TestGrantResources(t *testing.T) {
+	conn := []string{"read", "write"}
+	rw := func(id, access string) ResourceGrant { return ResourceGrant{ID: id, Access: access} }
+	section := &Grant{Enabled: true, Scopes: conn, Resources: []ResourceGrant{rw("a", AccessWrite), rw("b", AccessRead)}}
+	if got := Resolve(conn, section, nil).Resources; !reflect.DeepEqual(got, section.Resources) {
+		t.Fatalf("the section's resources = %+v", got)
+	}
+	// The workspace's grant decides alone: its files, not the section's
+	// and not both.
+	own := &Grant{Enabled: true, Scopes: []string{"read"}, Resources: []ResourceGrant{rw("c", AccessRead)}}
+	if got := Resolve(conn, section, own).Resources; !reflect.DeepEqual(got, own.Resources) {
+		t.Fatalf("the workspace's resources = %+v", got)
+	}
+	if got := Resolve(conn, section, &Grant{Enabled: true, Scopes: conn}).Resources; len(got) != 0 {
+		t.Fatalf("a workspace grant without resources gives %+v", got)
+	}
+	for name, a := range map[string]Access{
+		"switched off by the workspace": Resolve(conn, section, &Grant{}),
+		"a disabled grant":              Resolve(conn, &Grant{Scopes: conn, Resources: section.Resources}, nil),
+		"no usable scope":               Resolve(conn, &Grant{Enabled: true, Scopes: []string{"admin"}, Resources: section.Resources}, nil),
+	} {
+		if a.Enabled || len(a.Resources) != 0 {
+			t.Errorf("%s gives %+v", name, a)
+		}
+	}
+
+	selection := []Resource{{ID: "a", Name: "A", Access: AccessRead}, {ID: "b", Name: "B", Access: AccessWrite}, {ID: "c", Name: "C", Access: AccessWrite}, {ID: "x", Name: "X", Access: "admin"}}
+	got := Effective(selection, []ResourceGrant{rw("b", AccessRead), rw("a", AccessWrite), rw("gone", AccessWrite), rw("x", AccessRead), rw("c", "admin")})
+	want := []Resource{{ID: "a", Name: "A", Access: AccessRead}, {ID: "b", Name: "B", Access: AccessRead}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Effective = %+v, want %+v", got, want)
+	}
+	if got := Effective(selection, []ResourceGrant{rw("c", AccessWrite)}); len(got) != 1 || got[0].Access != AccessWrite {
+		t.Fatalf("Effective = %+v", got)
+	}
+	if got := Effective(selection, nil); got == nil || len(got) != 0 {
+		t.Fatalf("no grant gives %#v", got)
+	}
+	if got := Effective(nil, []ResourceGrant{rw("a", AccessWrite)}); len(got) != 0 {
+		t.Fatalf("nothing selected, but %+v is given", got)
+	}
+
+	norm, err := NormalizeResources([]ResourceGrant{rw("c", AccessWrite), rw("a", AccessRead)}, selection)
+	if err != nil || !reflect.DeepEqual(norm, []ResourceGrant{rw("a", AccessRead), rw("c", AccessWrite)}) {
+		t.Fatalf("NormalizeResources = %+v, %v", norm, err)
+	}
+	if norm, err = NormalizeResources(nil, selection); err != nil || norm == nil || len(norm) != 0 {
+		t.Fatalf("NormalizeResources(nil) = %#v, %v", norm, err)
+	}
+	for name, bad := range map[string][]ResourceGrant{
+		"more than the selection allows": {rw("a", AccessWrite)},
+		"not selected":                   {rw("gone", AccessRead)},
+		"named twice":                    {rw("b", AccessRead), rw("b", AccessWrite)},
+		"no such access":                 {rw("b", "admin")},
+		"no access":                      {rw("b", "")},
+	} {
+		if _, err := NormalizeResources(bad, selection); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
 }

@@ -85,6 +85,36 @@ var migrations = []string{
 	// from before has none, and so no credential that can be found.
 	`ALTER TABLE integration_connections ADD COLUMN secret_id TEXT NOT NULL DEFAULT ''; -- 32 hex digits, random; names the credential in the secret store
 	CREATE UNIQUE INDEX integration_connections_secret ON integration_connections (secret_id) WHERE secret_id <> '';`,
+	// 7: the resources (files, spreadsheets) the user selected for a
+	// connection, and whether each may be changed. A connection of a
+	// provider that limits connections to selected resources reaches
+	// nothing else.
+	`CREATE TABLE integration_resources (
+		connection_id INTEGER NOT NULL REFERENCES integration_connections (id) ON DELETE CASCADE,
+		resource_id   TEXT NOT NULL,                                       -- the service's ID of the resource
+		name          TEXT NOT NULL,                                       -- as the service named it when it was selected
+		kind          TEXT NOT NULL DEFAULT '',
+		url           TEXT NOT NULL DEFAULT '',
+		access        TEXT NOT NULL CHECK (access IN ('read', 'write')),   -- read only, or read and write
+		added_at      TEXT NOT NULL,
+		PRIMARY KEY (connection_id, resource_id)
+	);`,
+	// 8: the resources of a connection that a grant gives its section or
+	// workspace, and how. A grant without rows here gives none: selecting
+	// a file for a connection does not hand it to anyone. Rows go with the
+	// selected resource, and so with the connection, and with the section
+	// or the workspace.
+	`CREATE TABLE integration_grant_resources (
+		connection_id INTEGER NOT NULL,
+		section_id    INTEGER REFERENCES sections (id) ON DELETE CASCADE, -- the grant is this section's, or
+		workspace_id  TEXT REFERENCES workspaces (id) ON DELETE CASCADE,  -- this workspace's
+		resource_id   TEXT NOT NULL,
+		access        TEXT NOT NULL CHECK (access IN ('read', 'write')),  -- never more than the selected resource's
+		CHECK ((section_id IS NULL) <> (workspace_id IS NULL)),
+		FOREIGN KEY (connection_id, resource_id) REFERENCES integration_resources (connection_id, resource_id) ON DELETE CASCADE
+	);
+	CREATE UNIQUE INDEX integration_grant_resources_section ON integration_grant_resources (connection_id, section_id, resource_id) WHERE section_id IS NOT NULL;
+	CREATE UNIQUE INDEX integration_grant_resources_workspace ON integration_grant_resources (connection_id, workspace_id, resource_id) WHERE workspace_id IS NOT NULL;`,
 }
 
 // migrate applies the migrations the database has not seen yet, each in
