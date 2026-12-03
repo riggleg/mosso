@@ -40,6 +40,10 @@ const (
 	// Vercel Hobby plan limit (Pro/Enterprise allow more), so requests work on
 	// every plan and a forgotten sandbox cannot run for hours.
 	MaxTimeout = 45 * time.Minute
+	// MaxPlanTimeout is the longest session any Vercel plan allows (Pro and
+	// Enterprise). Extending a session past MaxTimeout, up to this, is only
+	// done when Mosso is told the plan allows it.
+	MaxPlanTimeout = 5 * time.Hour
 	// MaxOutputBytes caps how much stdout/stderr is kept per stream.
 	MaxOutputBytes = 1 << 20
 
@@ -422,6 +426,36 @@ func (c *Client) Get(ctx context.Context, name string, resume bool) (*Sandbox, e
 		return nil, fmt.Errorf("get sandbox: %w", err)
 	}
 	return sb, nil
+}
+
+// ExtendTimeout adds by to the timeout of the sandbox's current session, so
+// Vercel stops it that much later, and returns the sandbox with its new
+// timeout. Vercel refuses (an APIError that is not Transient) what would
+// take the session past the plan's maximum; SessionOver reports that the
+// session has ended already.
+func (c *Client) ExtendTimeout(ctx context.Context, sb Sandbox, by time.Duration) (*Sandbox, error) {
+	if by <= 0 {
+		return nil, errors.New("extend timeout: the extension must be positive")
+	}
+	var resp sandboxResponse
+	path := "/v2/sandboxes/sessions/" + url.PathEscape(sb.SessionID) + "/extend-timeout"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, map[string]int64{"duration": by.Milliseconds()}, &resp); err != nil {
+		return nil, fmt.Errorf("extend the session timeout: %w", err)
+	}
+	// The answer only describes the session; the rest stays as it was.
+	out := sb
+	if ms := resp.Session.Timeout; ms > 0 {
+		out.Timeout = time.Duration(ms) * time.Millisecond
+	} else {
+		out.Timeout += by
+	}
+	if start := resp.Session.StartedAt; start > 0 {
+		out.StartedAt = time.UnixMilli(start).UTC()
+	}
+	if resp.Session.Status != "" {
+		out.Status = resp.Session.Status
+	}
+	return &out, nil
 }
 
 // Stop stops the sandbox's current session. A persistent sandbox is

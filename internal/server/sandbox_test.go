@@ -73,6 +73,14 @@ type fakeVercel struct {
 	resumeFaults []string
 	resumes      int
 	lookups      int
+	// extensions records each extension of a session's timeout, in ms.
+	// extendFault, if set, is the HTTP status every extension fails with;
+	// maxTimeout, if set, is the plan's longest session in ms: extensions
+	// past it are refused, like Vercel does.
+	extensions  []int64
+	extendCalls int
+	extendFault int
+	maxTimeout  int64
 }
 
 type fakeSandbox struct {
@@ -120,6 +128,8 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.writeFiles(w, r, parts[4])
 		case r.Method == http.MethodPost && strings.HasSuffix(p, "/fs/read"):
 			f.readFile(w, r, parts[4])
+		case r.Method == http.MethodPost && strings.HasSuffix(p, "/extend-timeout"):
+			f.extendTimeout(w, r, parts[4])
 		case r.Method == http.MethodPost && strings.HasSuffix(p, "/cmd"):
 			f.startCommand(w, r, parts[4])
 		case r.Method == http.MethodGet && len(parts) == 7 && parts[5] == "cmd":
@@ -278,6 +288,31 @@ func (f *fakeVercel) stopLocked(name string) {
 	if fw := f.workers[name]; fw != nil {
 		fw.stop()
 	}
+}
+
+// extendTimeout adds to a running session's timeout.
+func (f *fakeVercel) extendTimeout(w http.ResponseWriter, r *http.Request, session string) {
+	var body struct {
+		Duration int64 `json:"duration"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sb := f.sandboxes[f.sessions[session]]
+	f.extendCalls++
+	switch {
+	case f.extendFault != 0:
+		w.WriteHeader(f.extendFault)
+		_, _ = fmt.Fprintf(w, `{"error":{"code":"scripted","message":"scripted %d"}}`, f.extendFault)
+		return
+	case body.Duration <= 0 || (f.maxTimeout > 0 && sb.timeout+body.Duration > f.maxTimeout):
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"code":"bad_request","message":"the timeout exceeds the plan's maximum"}}`)
+		return
+	}
+	f.extensions = append(f.extensions, body.Duration)
+	sb.timeout += body.Duration
+	_, _ = fmt.Fprintf(w, `{"session":{"id":%q,"status":"running","timeout":%d,"startedAt":%d}}`, sb.session, sb.timeout, sb.started.UnixMilli())
 }
 
 // timeout simulates Vercel stopping the sandbox's session at its timeout.

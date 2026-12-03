@@ -64,8 +64,8 @@ and runs it:
   which has finished by then. Do not put secrets in the script itself; it
   is saved in Mosso's database and copied into the sandbox.
 - **for up to 20 minutes.** Longer, and it is stopped and the workspace is
-  not created. It also counts against the sandbox session (45 minutes by
-  default).
+  not created. It also counts against the sandbox session, which Mosso
+  keeps alive during the setup, up to 45 minutes from its start by default.
 
 Its full output is also kept in `/vercel/sandbox/.mosso/setup.log`. The chat
 shows the first 256 KiB. Scripts can be up to 64 KiB.

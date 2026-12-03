@@ -19,11 +19,11 @@ import (
 	"github.com/riggleg/mosso/internal/vercel"
 )
 
-// defaultWorkspaceTimeout is the sandbox session length for a workspace
-// when the request does not set one. Sessions are the unit Vercel bills
-// and limits (45 minutes on Hobby); the workspace itself persists across
-// sessions, so the longest allowed session is the most convenient.
-const defaultWorkspaceTimeout = vercel.MaxTimeout
+// defaultWorkspaceTimeout is the timeout a workspace's sandbox sessions
+// start with when the request does not set one. Mosso extends a session
+// while the workspace is used (see lifecycle.go), so this is how long an
+// unused sandbox runs before Vercel stops it, not how long Claude can work.
+const defaultWorkspaceTimeout = defaultIdleTimeout
 
 // setupTimeout bounds provisioning, cloning and installing Claude Code; a
 // setup script gets setupScriptTimeout more.
@@ -95,6 +95,7 @@ type workspace struct {
 	PullRequests []pullRequestRecord `json:"pull_requests,omitempty"`
 	// Status is "creating", "connecting" (checking the sandbox after a
 	// restart), "ready", "working" (Claude or a publish is running),
+	// "resuming" (the stopped sandbox is being resumed from its snapshot),
 	// "stopped" (the sandbox session ended; the next message resumes it),
 	// "terminated" (history: the sandbox was deleted) or "error" (the last
 	// turn or publish failed, or the sandbox is gone); Error says why. Both
@@ -117,8 +118,16 @@ type workspace struct {
 
 	creating   bool
 	connecting bool
-	step       string // see Step
-	chat       *chat
+	// resuming says the stopped sandbox is being resumed right now.
+	// sandboxSem lets one caller at a time resume the sandbox or extend its
+	// session (see lockSandbox). extendRefused is the sandbox session
+	// Vercel refused to extend, which is not asked again. Guarded by
+	// Server.mu.
+	resuming      bool
+	sandboxSem    chan struct{}
+	extendRefused string
+	step          string // see Step
+	chat          *chat
 	// attachments are the files uploaded to the workspace's sandbox, by
 	// ID; attachBytes is their total size. Guarded by Server.mu.
 	attachments    map[string]attachment
@@ -184,6 +193,8 @@ func (s *Server) snapshotLocked(ws *workspace) workspace {
 		c.Status = "terminated"
 	case ws.sandboxState == sandboxGone:
 		c.Status, c.Error = "error", goneMessage
+	case ws.resuming:
+		c.Status = "resuming"
 	case s.busy[ws.Name]:
 		c.Status = "working"
 	case ws.sandboxState == sandboxStopped || expired:

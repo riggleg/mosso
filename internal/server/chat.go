@@ -16,8 +16,13 @@ import (
 
 	"github.com/riggleg/mosso/internal/claude"
 	"github.com/riggleg/mosso/internal/github"
+	"github.com/riggleg/mosso/internal/vercel"
 	"github.com/riggleg/mosso/internal/worker"
 )
+
+// sessionEndedNotice tells the user a turn was cut short by the end of the
+// sandbox session.
+const sessionEndedNotice = "Interrupted: the sandbox session ended while Claude was working. What Claude saved before that is in the sandbox and shown here when it resumes; send a follow-up to let Claude continue."
 
 // streamPing is how often an idle event stream sends a keep-alive comment.
 const streamPing = 15 * time.Second
@@ -270,21 +275,21 @@ func (s *Server) beginTurnLocked(ws *workspace, token claude.Token, prompt strin
 // submitTurn gets the sandbox and worker ready and hands them the message.
 // From then on the worker runs Claude and the follower records the events.
 func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, token claude.Token, prompt string, atts []attachment, sid string) error {
-	if err := s.connect(ctx, ws); err != nil {
+	session, err := s.prepareSandbox(ctx, ws)
+	if vercel.SessionOver(err) && ctx.Err() == nil {
+		// The session ended just now, or behind Mosso's back. Nothing has
+		// been sent yet, so the sandbox is resumed and the message goes on.
+		s.sessionEnded(ws, session)
+		session, err = s.prepareSandbox(ctx, ws)
+	}
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
-	session := ws.Sandbox.SessionID
 	stopped := run.stopped
 	s.mu.Unlock()
 	if stopped {
 		return errors.New("stopped before it started")
-	}
-	// Claude Code was installed when the workspace was created and the
-	// install persists with the sandbox; this is a quick check unless the
-	// install failed then.
-	if err := s.ensureClaude(ctx, ws.Name, session); err != nil {
-		return err
 	}
 	s.syncBeforeTurn(ctx, ws)
 	s.mu.Lock()
@@ -348,12 +353,38 @@ func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, to
 			ws.chat.entries[run.userIdx].Seq = acc.Seq
 		}
 	}
+	if ws.Sandbox.SessionID != session || ws.sandboxState != sandboxRunning {
+		// The session ended as the message arrived. sessionEnded leaves a
+		// turn that is still being submitted alone, so the interruption is
+		// recorded here, as for any turn the session ends under.
+		ws.interruptedTask = run.taskID
+		ws.chat.add(chatEntry{Type: "notice", Text: sessionEndedNotice})
+		s.finishTurnLocked(ws, run)
+		return nil
+	}
 	s.persistLocked(ws)
 	if run.stopped {
 		// Stop arrived while the message was on its way.
 		go s.stopTask(ws.Sandbox.SessionID)
 	}
 	return nil
+}
+
+// prepareSandbox gets the workspace's sandbox ready for a message: running,
+// with the worker and Claude Code. It returns the sandbox session, also
+// with an error.
+func (s *Server) prepareSandbox(ctx context.Context, ws *workspace) (string, error) {
+	err := s.connect(ctx, ws)
+	s.mu.Lock()
+	session := ws.Sandbox.SessionID
+	s.mu.Unlock()
+	if err != nil {
+		return session, err
+	}
+	// Claude Code was installed when the workspace was created and the
+	// install persists with the sandbox; this is a quick check unless the
+	// install failed then.
+	return session, s.ensureClaude(ctx, ws.Name, session)
 }
 
 // stopTask asks the worker to interrupt its task, in the background.

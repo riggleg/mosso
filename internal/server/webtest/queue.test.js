@@ -75,3 +75,22 @@ test("a message is queued while Claude works or while others wait", () => {
   assert.strictEqual(Queue.queuesNext({ status: "error", sandbox_state: "gone", queue: [q("q_1", "one")] }), false);
   assert.strictEqual(Queue.queuesNext(null), false);
 });
+
+test("messages sent to a stopped sandbox wait while it resumes", () => {
+  const ws = { status: "resuming", sandbox_state: "stopped", queue: [q("q_1", "one")] };
+  const v = Queue.view(ws);
+  assert.match(v.note, /sandbox is resuming/);
+  assert.strictEqual(v.canResume, false);
+  assert.deepStrictEqual(v.items.map((i) => [i.label, i.canCancel]), [["Queued", true]]);
+  // Anything sent meanwhile joins them.
+  assert.strictEqual(Queue.queuesNext({ status: "resuming", sandbox_state: "stopped" }), true);
+});
+
+test("a message is kept when the sandbox cannot be resumed", () => {
+  const v = Queue.view({ status: "stopped", sandbox_state: "stopped", queue_paused: "failed", queue: [q("q_1", "one")] });
+  assert.match(v.note, /could not be resumed/);
+  assert.strictEqual(v.canResume, true);
+  assert.deepStrictEqual(v.items.map((i) => [i.text, i.label, i.canCancel]), [["one", "Queued", true]]);
+  // A failed turn in a running sandbox keeps its own wording.
+  assert.match(Queue.view({ status: "error", queue_paused: "failed", queue: [q("q_1", "one")] }).note, /last message failed/);
+});

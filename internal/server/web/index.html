@@ -23,7 +23,7 @@
     <nav id="workspace-list" aria-label="Workspaces"></nav>
     <footer id="sidebar-footer">
       <ul id="checks" aria-label="Configuration"></ul>
-      <p class="limitation">Workspaces and chats are saved on this machine and in each persistent sandbox. Claude keeps working in the sandbox when Mosso stops; Mosso catches up when it starts again. Sandbox sessions last up to 45 minutes and resume on your next message. Terminate deletes a workspace's sandbox; its conversation stays in the history and can be archived. Branches and pull requests stay on GitHub.</p>
+      <p class="limitation">Workspaces and chats are saved on this machine and in each persistent sandbox. Claude keeps working in the sandbox when Mosso stops; Mosso catches up when it starts again. A sandbox stops when it has not been used for 30 minutes (or its session reaches the longest Vercel allows, 45 minutes by default) and resumes on your next message. Terminate deletes a workspace's sandbox; its conversation stays in the history and can be archived. Branches and pull requests stay on GitHub.</p>
     </footer>
   </aside>
 
@@ -141,7 +141,7 @@
         </label>
         <p class="muted small-text">Prefilled from the section, or the defaults from Settings without one; changes apply to this workspace only. A failing setup script stops the creation and destroys the sandbox.</p>
       </details>
-      <p class="muted small-text">Mosso provisions a persistent sandbox (sessions of up to 45 minutes, resumed as needed), clones the base branch onto a new working branch, runs the setup script if there is one, and installs Claude Code and the Mosso worker. This takes about a minute plus the setup script; the workspace opens while it is set up, and Claude starts on your first message when it is ready, even if you close Mosso's page. The workspace keeps its model, image, setup script and instructions for its whole life, even if its section changes.</p>
+      <p class="muted small-text">Mosso provisions a persistent sandbox (it stops when unused and is resumed as needed), clones the base branch onto a new working branch, runs the setup script if there is one, and installs Claude Code and the Mosso worker. This takes about a minute plus the setup script; the workspace opens while it is set up, and Claude starts on your first message when it is ready, even if you close Mosso's page. The workspace keeps its model, image, setup script and instructions for its whole life, even if its section changes.</p>
       <p id="create-error" class="error-text hidden"></p>
       <div class="dialog-actions">
         <button id="create-cancel" type="button">Cancel</button>

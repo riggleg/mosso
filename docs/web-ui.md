@@ -84,12 +84,23 @@ Mosso or close the laptop at any time. Claude keeps working in the sandbox
 under the Mosso worker, and the conversation is replayed when you come back,
 including what happened while Mosso was away. See [worker.md](worker.md).
 
-When a sandbox's session has ended (Vercel stops sessions after 45 minutes)
-the header says **Sandbox stopped** and the sidebar dot turns grey. The
-conversation is still there; sending a message, publishing, or clicking
-**Resume sandbox** starts a new session from the saved snapshot in a few
-seconds. If Claude was interrupted by the session ending, the chat says so;
-ask it to continue.
+The header shows when the sandbox session ends. Mosso extends it whenever
+you send a message and keeps it alive while Claude works or messages are
+queued; a sandbox nobody uses stops after 30 minutes (see
+[worker.md](worker.md#the-sandbox-sessions-lifetime)).
+
+When a sandbox's session has ended the header says **Sandbox stopped** and
+the sidebar dot turns grey. The conversation is still there; sending a
+message, publishing, or clicking **Resume sandbox** starts a new session
+from the saved snapshot in a few seconds. While that happens the workspace
+says **Resuming**, the bar above the composer shows "Resuming the sandbox
+from its last snapshot…" with the time it has taken, and a message you sent
+waits at the end of the chat, marked **Queued**; it is sent as soon as the
+sandbox is ready. If the sandbox cannot be resumed, the chat shows why and
+the message stays there, with **Resume queue** to try again and **Cancel**
+to drop it; it is not lost if you reload the page or restart Mosso. If
+Claude was interrupted by the session ending, the chat says so; ask it to
+continue.
 
 Resuming rides out a passing Vercel hiccup by itself (`resumeSandbox` in
 `internal/server/restore.go`): a failed connection, a request that times
@@ -106,9 +117,11 @@ is shown only when the last attempt fails.
 
 ## Limitations
 
-- **Sessions end after 45 minutes.** Claude is interrupted if it is still
-  working then; what it saved stays, and a follow-up continues the
-  conversation. Mosso does not extend or restart sessions by itself.
+- **Sessions end after 45 minutes at most** (the Vercel Hobby plan's limit;
+  `MOSSO_SANDBOX_MAX_SESSION` raises it on plans that allow more). Mosso
+  extends a session up to that while it is used. Claude is interrupted if it
+  is still working then; what it saved stays, and a follow-up continues the
+  conversation. Mosso does not restart interrupted work by itself.
 - **Snapshots are Vercel's.** Resuming depends on the automatic snapshot
   Vercel takes when a session stops; see the durability caveats in
   [worker.md](worker.md#what-survives-what). The history Mosso has shown
@@ -203,13 +216,14 @@ These come in addition to the endpoints in [github.md](github.md) and
 ```
 
 `status` is `creating`, `connecting` (Mosso restarted and is checking the
-sandbox), `ready`, `working` (Claude or a publish is running), `stopped`
+sandbox), `ready`, `working` (Claude or a publish is running), `resuming`
+(the stopped sandbox is being resumed from its snapshot), `stopped`
 (the sandbox session ended; the next message resumes it), `terminated`
 (history: the sandbox was deleted) or `error` (the last turn or publish
 failed, or the sandbox is gone; `error` says why).
 `sandbox_state` is `running`, `stopped`, `gone` or `terminated`;
-`expires_at`, the end of the current session, is omitted while the sandbox
-is stopped. `archived_at` is set while the workspace is archived, and
+`expires_at`, the end of the current session, moves when Mosso extends the
+session and is omitted while the sandbox is stopped. `archived_at` is set while the workspace is archived, and
 `"unsaved": true` while Mosso's last attempt to save the workspace failed
 (see [history.md](history.md#if-the-database-cannot-be-written)). Workspace
 creation also installs Claude Code and starts the worker, so the first

@@ -398,6 +398,13 @@ func TestWorkspaceShowsCreatingWhileCloning(t *testing.T) {
 
 func TestWorkspaceExpiredStatus(t *testing.T) {
 	srv, _, _, ws := newChatServer(t)
+	// Creating the workspace connects to it in the background, which would
+	// resume a sandbox it finds expired: let that finish first.
+	waitFor(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.workspaces[ws.Name].follower != nil
+	})
 	srv.mu.Lock()
 	srv.workspaces[ws.Name].ExpiresAt = time.Now().Add(-time.Second)
 	srv.mu.Unlock()
