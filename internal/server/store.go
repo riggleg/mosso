@@ -133,6 +133,9 @@ type workspaceState struct {
 	QueuePaused string          `json:"queue_paused,omitempty"`
 	// Title is the workspace's title in the sidebar (see workspace.Title).
 	Title string `json:"title,omitempty"`
+	// ActiveAt is when the chat last saw activity (see chat.activeAt),
+	// kept here for the history, whose chats are not loaded at a start.
+	ActiveAt time.Time `json:"active_at,omitzero"`
 	// Owned are the branches the workspace created on GitHub (see
 	// workspace.owned). OwnedTracked says Owned is that list; records
 	// from before Mosso kept it have false, and loadWorkspace works the

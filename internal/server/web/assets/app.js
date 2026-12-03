@@ -701,11 +701,11 @@ async function refreshList() {
   if (state.selected && !state.workspaces.some((w) => w.name === state.selected) && !state.listError) {
     select(null);
   } else if (!state.selected && state.workspaces.length) {
-    // Open the workspace in the URL, else the newest one with a sandbox,
+    // Open the workspace in the URL, else the one with a sandbox last active,
     // else the newest in the history. Archived ones only open when asked.
     const fromHash = decodeURIComponent(location.hash.replace(/^#\/?/, ""));
     const groups = Sections.group(state.workspaces, []);
-    const pick = state.workspaces.find((w) => w.name === fromHash) || groups.unsectioned[groups.unsectioned.length - 1] || groups.history[0];
+    const pick = state.workspaces.find((w) => w.name === fromHash) || groups.unsectioned[0] || groups.history[0];
     if (pick) select(pick.name);
   }
   const cur = state.workspaces.find((w) => w.name === state.selected);

@@ -210,6 +210,7 @@ func (s *Server) loadWorkspace(rec workspaceRecord) (*workspace, error) {
 		ws.attachBytes += a.Size
 	}
 	ws.chat.sessionID = rec.SessionID
+	ws.chat.activeAt = rec.ActiveAt
 	ws.chat.persist = s.persister(ws)
 	if ws.sandboxState == sandboxTerminated {
 		// History: nothing more happens in it, so its chat stays in the
@@ -723,7 +724,7 @@ func (s *Server) saveLocked(ws *workspace) error {
 			Pushed: ws.pushed, SessionID: ws.chat.sessionID, LastSeq: ws.lastSeq, TaskRunning: ws.taskRunning,
 			QueuedPrompt: ws.queuedPrompt, PullRequests: ws.PullRequests, Branches: ws.branches,
 			Queue: ws.Queue, QueuePaused: ws.QueuePaused, Title: ws.Title,
-			Owned: ws.owned, OwnedTracked: true,
+			Owned: ws.owned, OwnedTracked: true, ActiveAt: ws.chat.activeAt,
 		},
 	}
 	for _, a := range ws.attachments {

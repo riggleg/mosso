@@ -43,8 +43,9 @@ SQLite database next to the workspaces (see [history.md](history.md)).
   listed changes: its saved configuration, sandbox, instructions and
   conversation stay as they are.
 
-The sidebar lists every section with its running workspaces underneath,
-then *Unsectioned* (workspaces in no section, including every workspace
+The sidebar lists every section with its running workspaces underneath
+(the one with the most recent activity first: a message you sent, a turn
+that ended, a push; not each step of a turn in progress), then *Unsectioned* (workspaces in no section, including every workspace
 from before sections existed), then **History** and **Archived** as before.
 History and archived workspaces keep their section, which the sidebar shows
 next to each one, and which is still theirs if they are unarchived. Without
