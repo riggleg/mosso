@@ -80,7 +80,11 @@ Sandboxes are billed while running, so Mosso layers several safeguards:
 - **Vercel-side timeout**: every sandbox is created with a timeout (10 minutes by
   default) after which Vercel stops it, even if Mosso crashes.
   Mosso caps the timeout at 45 minutes, the Vercel Hobby plan maximum, so it
-  works on every plan; Pro/Enterprise allow longer, but Mosso does not request it.
+  works on every plan. A workspace's sandbox starts with 30 minutes and is
+  extended only while it is used, never past 45 minutes from the session's
+  start unless `MOSSO_SANDBOX_MAX_SESSION` says the plan allows more (up to
+  5 hours on Pro/Enterprise); an unused one stops by itself. See
+  [worker.md](worker.md#the-sandbox-sessions-lifetime).
 - **Limit**: at most 5 sandboxes run at once (stopped workspaces do not
   count); further create requests get `429` until one is destroyed or
   stops.

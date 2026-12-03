@@ -378,20 +378,13 @@ func queuedEntry(c *chat) int {
 }
 
 // connect makes the workspace's sandbox usable: it resumes the sandbox if
-// its session has ended, makes sure the worker runs, and follows the
-// worker's events from where Mosso left off. It is safe to call often.
+// its session has ended and extends the session otherwise (see
+// ensureRunning), makes sure the worker runs, and follows the worker's
+// events from where Mosso left off. It is safe to call often, and from
+// several requests at once.
 func (s *Server) connect(ctx context.Context, ws *workspace) error {
-	s.mu.Lock()
-	state := ws.sandboxState
-	expired := !ws.ExpiresAt.IsZero() && time.Now().After(ws.ExpiresAt)
-	s.mu.Unlock()
-	if msg := noSandbox(state); msg != "" {
-		return errors.New(msg)
-	}
-	if state != sandboxRunning || expired {
-		if err := s.resume(ctx, ws); err != nil {
-			return err
-		}
+	if err := s.ensureRunning(ctx, ws); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	session := ws.Sandbox.SessionID
@@ -419,7 +412,8 @@ func (s *Server) connect(ctx context.Context, ws *workspace) error {
 
 // resume boots a new session of the stopped persistent sandbox. The
 // filesystem (checkout, worker log, Claude Code transcripts) comes back
-// from the last snapshot; the worker is started again by connect.
+// from the last snapshot; the worker is started again by connect. Call with
+// the sandbox locked (see ensureRunning).
 func (s *Server) resume(ctx context.Context, ws *workspace) error {
 	s.addEntry(ws.chat, chatEntry{Type: "notice", Text: "Resuming the sandbox from its last snapshot…"})
 	sb, err := s.resumeSandbox(ctx, ws.Name)
@@ -649,11 +643,13 @@ func (s *Server) sessionEnded(ws *workspace, session string) {
 	ws.sandboxState = sandboxStopped
 	ws.Sandbox.Status = "stopped"
 	ws.ExpiresAt = time.Time{}
-	if ws.taskRunning {
+	// A message that is still on its way to the worker is not interrupted:
+	// submitTurn, which is sending it, resumes the sandbox for it or fails.
+	if run := ws.chat.running; ws.taskRunning && (run == nil || run.taskID != "") {
 		if ws.chat.running != nil {
 			ws.interruptedTask = ws.chat.running.taskID
 		}
-		ws.chat.add(chatEntry{Type: "notice", Text: "Interrupted: the sandbox session ended while Claude was working. What Claude saved before that is in the sandbox and shown here when it resumes; send a follow-up to let Claude continue."})
+		ws.chat.add(chatEntry{Type: "notice", Text: sessionEndedNotice})
 		s.finishTurnLocked(ws, ws.chat.running)
 	}
 	ws.chat.notify()

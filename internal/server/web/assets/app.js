@@ -853,6 +853,8 @@ function statusLabel(ws) {
       return "Setting up";
     case "connecting":
       return "Connecting";
+    case "resuming":
+      return "Resuming";
     case "working":
       return "Working";
     case "stopped":
@@ -911,7 +913,7 @@ function renderHeader() {
       h("a", { class: "pr-link", href: pr.url, target: "_blank", rel: "noopener noreferrer", text: pr.label, title: pr.title }),
     ),
   );
-  const busy = ws.status === "working" || ws.status === "creating" || ws.status === "connecting";
+  const busy = ws.status === "working" || ws.status === "creating" || ws.status === "connecting" || ws.status === "resuming";
   // History is read-only: it can only be archived (or brought back).
   const past = isTerminated(ws);
   const archive = $("archive");
@@ -1016,10 +1018,16 @@ function renderExpiry() {
     el.title = "Mosso restarted and is reconnecting to the sandbox.";
     return;
   }
+  if (ws.status === "resuming") {
+    el.textContent = "Resuming the sandbox…";
+    el.className = "muted";
+    el.title = "Mosso is starting a new sandbox session from the saved snapshot. Messages you send meanwhile are queued and sent when it is ready.";
+    return;
+  }
   if (!ws.expires_at || ws.status === "stopped") {
     el.textContent = "Sandbox stopped";
     el.className = "muted";
-    el.title = "The sandbox session ended (sessions last up to 45 minutes). Its files and the conversation are saved; sending a message or clicking Resume starts a new session.";
+    el.title = "The sandbox session ended: it was not used for a while, or it reached the longest a session may last. Its files and the conversation are saved; sending a message or clicking Resume starts a new session.";
     return;
   }
   const left = new Date(ws.expires_at).getTime() - Date.now();
@@ -1030,11 +1038,11 @@ function renderExpiry() {
     el.textContent = "Session ends in " + (left < 60000 ? "under a minute" : Math.floor(left / 60000) + " min");
     el.className = left < 5 * 60000 ? "soon" : "muted";
   }
-  el.title = "Vercel stops the sandbox session at " + new Date(ws.expires_at).toLocaleTimeString() + ". Claude's work is saved in the sandbox and resumes with your next message.";
+  el.title = "Vercel stops the sandbox session at " + new Date(ws.expires_at).toLocaleTimeString() + " unless it is used: Mosso extends the session when you send a message and while Claude works, up to the longest a session may last. Claude's work is saved in the sandbox and resumes with your next message.";
 }
 
 function isWorking() {
-  return state.ws && (state.ws.status === "working" || state.ws.status === "creating" || state.ws.status === "connecting");
+  return state.ws && ["working", "creating", "connecting", "resuming"].includes(state.ws.status);
 }
 
 function lastEntryOf(types) {
@@ -1075,7 +1083,13 @@ function renderWorking() {
       if (lastEntryOf(["user"])) text += " Claude starts on your message when it is ready.";
     }
     else if (ws.status === "connecting") text = "Reconnecting to the sandbox after a restart…";
-    else if (running) {
+    else if (ws.status === "resuming") {
+      // The notice the server adds when it starts resuming times it.
+      text = "Resuming the sandbox from its last snapshot…";
+      const notice = lastEntryOf(["notice"]);
+      if (notice && notice.text.startsWith("Resuming")) since = notice;
+      if (ws.queue && ws.queue.length) text += ws.queue.length === 1 ? " Your message is sent when it is ready." : " Your messages are sent when it is ready.";
+    } else if (running) {
       text = "Claude is working…";
       since = lastEntryOf(["user"]);
     } else if (state.publishing || (lastEntryOf(["notice"]) || {}).text?.startsWith("Publishing")) {
@@ -1085,7 +1099,7 @@ function renderWorking() {
     $("working-text").textContent = text;
     $("working-time").textContent = since ? fmtDuration(Date.now() - new Date(since.time).getTime()) : "";
     // Nothing runs until the workspace is set up, so there is nothing to stop.
-    $("stop").classList.toggle("hidden", !running || ws.status === "creating");
+    $("stop").classList.toggle("hidden", !running || ws.status === "creating" || ws.status === "resuming");
   }
 
   const prompt = $("prompt");
@@ -1114,12 +1128,15 @@ function renderWorking() {
   } else if (ws && ws.status === "creating") {
     prompt.placeholder = "The workspace is being set up…";
     hint.textContent = "";
+  } else if (ws && ws.status === "resuming") {
+    prompt.placeholder = "The sandbox is resuming. Send your next message to queue it: it is sent when the sandbox is ready.";
+    hint.textContent = uploading ? "Waiting for attachments…" : "Resuming: new messages are queued.";
   } else if (queues) {
     prompt.placeholder = "Claude is busy. Send your next message to queue it: queued messages are sent in order, each when Claude has finished the one before.";
     hint.textContent = uploading ? "Waiting for attachments…" : "Busy: new messages are queued.";
   } else if (ws && ws.status === "stopped") {
     prompt.placeholder = "Ask Claude to make a change…  (the stopped sandbox resumes first, which takes a few seconds)";
-    hint.textContent = "Sandbox stopped; sending resumes it.";
+    hint.textContent = "Sandbox stopped; sending resumes it. Your message is kept if that fails.";
   } else if (busy) {
     prompt.placeholder = "Mosso is reconnecting to the sandbox. You can type your next message.";
     hint.textContent = "Busy";

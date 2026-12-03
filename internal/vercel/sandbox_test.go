@@ -681,3 +681,43 @@ func TestTransientNetworkErrors(t *testing.T) {
 		t.Fatalf("bad certificate: err = %v, transient = %t", err, Transient(err))
 	}
 }
+
+func TestExtendTimeout(t *testing.T) {
+	f, c := newFakeAPI(t)
+	start := time.UnixMilli(1700000000000).UTC()
+	sb := Sandbox{Name: "mosso-1", SessionID: "sbx_1", Status: "running", StartedAt: start, Timeout: 10 * time.Minute, Persistent: true}
+	f.handle("POST /v2/sandboxes/sessions/sbx_1/extend-timeout", reply(200, `{"session":{"id":"sbx_1","status":"running","timeout":900000,"startedAt":1700000000000}}`))
+	got, err := c.ExtendTimeout(context.Background(), sb, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Timeout != 15*time.Minute || !got.ExpiresAt().Equal(start.Add(15*time.Minute)) || got.Name != "mosso-1" || !got.Persistent {
+		t.Fatalf("extended sandbox = %+v", got)
+	}
+	f.mu.Lock()
+	body := f.requests[len(f.requests)-1].Body
+	f.mu.Unlock()
+	if body["duration"] != float64(300000) {
+		t.Fatalf("request body = %v, want a duration of 300000 ms", body)
+	}
+
+	// An answer without a timeout: the extension is added to what was known.
+	f.handle("POST /v2/sandboxes/sessions/sbx_1/extend-timeout", reply(200, `{"session":{"id":"sbx_1"}}`))
+	if got, err = c.ExtendTimeout(context.Background(), sb, time.Minute); err != nil || got.Timeout != 11*time.Minute {
+		t.Fatalf("extended sandbox = %+v, %v", got, err)
+	}
+
+	// Past the plan's maximum: refused, and not worth retrying.
+	f.handle("POST /v2/sandboxes/sessions/sbx_1/extend-timeout", reply(400, `{"error":{"code":"bad_request","message":"exceeds the maximum timeout"}}`))
+	if _, err = c.ExtendTimeout(context.Background(), sb, time.Hour); err == nil || Transient(err) || SessionOver(err) {
+		t.Fatalf("refused extension = %v, want a permanent error", err)
+	}
+	// The session ended meanwhile.
+	f.handle("POST /v2/sandboxes/sessions/sbx_1/extend-timeout", reply(410, `{"error":{"code":"sandbox_stopped","message":"stopped"}}`))
+	if _, err = c.ExtendTimeout(context.Background(), sb, time.Minute); !SessionOver(err) {
+		t.Fatalf("extension of an ended session = %v, want SessionOver", err)
+	}
+	if _, err = c.ExtendTimeout(context.Background(), sb, 0); err == nil {
+		t.Fatal("a zero extension must be refused")
+	}
+}

@@ -190,7 +190,7 @@ dialog ol.steps ul { margin: 4px 0 0; padding-left: 18px; }
 .model { font-size: 12px; color: var(--muted); border: 1px solid var(--border); border-radius: 10px; padding: 1px 8px; white-space: nowrap; }
 .status { font-size: 12px; border-radius: 10px; padding: 1px 8px; background: var(--bg-soft); color: var(--muted); }
 .status.ready { color: var(--ok); }
-.status.working, .status.creating, .status.connecting { color: var(--accent); background: var(--accent-soft); }
+.status.working, .status.creating, .status.connecting, .status.resuming { color: var(--accent); background: var(--accent-soft); }
 .status.stopped { color: var(--muted); background: var(--bg-soft); }
 .status.error { color: var(--danger); background: var(--danger-soft); }
 .ws-meta { display: flex; align-items: center; gap: 10px; }

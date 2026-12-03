@@ -64,6 +64,11 @@ type Server struct {
 	// approvalTimeout is how long a push waits for the user's approval;
 	// shortened in tests.
 	approvalTimeout time.Duration
+	// idleTimeout is how long a workspace's sandbox keeps running after it
+	// was last used, and maxSession the longest one of its sessions may
+	// live (see lifecycle.go). Guarded by mu.
+	idleTimeout time.Duration
+	maxSession  time.Duration
 	// workerBinary returns the mosso-worker binary to upload into a
 	// sandbox; replaced in tests.
 	workerBinary func(context.Context) ([]byte, error)
@@ -149,6 +154,8 @@ func New(client *vercel.Client) *Server {
 		gitFetch:        (*github.Mirror).Fetch,
 		gitRename:       (*github.Mirror).Rename,
 		approvalTimeout: approvalTimeout,
+		idleTimeout:     defaultIdleTimeout,
+		maxSession:      vercel.MaxTimeout,
 		workerBinary:    worker.Binary,
 		sandboxes:       map[string]vercel.Sandbox{},
 		claudeInstalled: map[string]bool{},
@@ -158,6 +165,9 @@ func New(client *vercel.Client) *Server {
 		imageSem:        make(chan struct{}, 2),
 	}
 	s.githubClient = s.loadGitHubClient
+	if client != nil {
+		go s.keepAliveLoop()
+	}
 	return s
 }
 

@@ -275,8 +275,9 @@ func TestReconnectAfterSandboxSessionStoppedResumesIt(t *testing.T) {
 		t.Fatalf("chat status = %d", resp.StatusCode)
 	}
 	more := fresh.until("result")
-	if got := entryTypes(more); got != "user notice claude:tool_use claude:tool_result result" || !strings.HasPrefix(more[1].Text, "Resuming the sandbox") {
-		t.Fatalf("entries = %s: %+v", got, more[1])
+	// The message waits in the queue while the sandbox resumes.
+	if got := entryTypes(more); got != "notice user claude:tool_use claude:tool_result result" || !strings.HasPrefix(more[0].Text, "Resuming the sandbox") || more[1].Text != "second" {
+		t.Fatalf("entries = %s: %+v", got, more[:2])
 	}
 	newSession := h.fake.session(h.ws.Name)
 	if newSession == oldSession || !strings.HasSuffix(newSession, "_2") {
@@ -348,7 +349,7 @@ func TestSessionEndsWhileClaudeWorks(t *testing.T) {
 	h.chat("continue")
 	more := events.until("result")
 	got := entryTypes(more)
-	if got != "user notice claude:tool_use claude:tool_result result" || !strings.HasPrefix(more[1].Text, "Resuming") {
+	if got != "notice user claude:tool_use claude:tool_result result" || !strings.HasPrefix(more[0].Text, "Resuming") {
 		t.Fatalf("entries after resume = %s", got)
 	}
 	// Only Mosso's interruption notice is shown, not the worker's as well.

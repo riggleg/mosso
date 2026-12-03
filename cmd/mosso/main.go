@@ -18,6 +18,10 @@ import (
 	"github.com/riggleg/mosso/internal/vercel"
 )
 
+// envMaxSession is the longest a sandbox session may live, as a Go
+// duration, for Vercel plans that allow more than the Hobby plan.
+const envMaxSession = "MOSSO_SANDBOX_MAX_SESSION"
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "auth" {
 		if err := runAuth(context.Background(), os.Args[2:]); err != nil {
@@ -60,6 +64,18 @@ func main() {
 		log.Print("git is not installed on this machine: workspaces cannot fetch from or push to GitHub until it is (on macOS: xcode-select --install)")
 	}
 	srv := server.New(client)
+	// Sandbox sessions are extended while they are used, up to the Hobby
+	// plan's 45 minutes unless the plan is said to allow more.
+	if v := os.Getenv(envMaxSession); v != "" {
+		d, err := time.ParseDuration(v)
+		if err == nil {
+			err = srv.SetMaxSession(d)
+		}
+		if err != nil {
+			log.Fatalf("$%s=%q: %v (for example 5h)", envMaxSession, v, err)
+		}
+		log.Printf("sandbox sessions may be extended up to %s", d)
+	}
 	// Workspaces and chats are saved in a SQLite database: their history
 	// outlives restarts and sandboxes, and live ones are reconnected to.
 	if *dbPath == "" {

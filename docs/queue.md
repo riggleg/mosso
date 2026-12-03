@@ -15,7 +15,9 @@ Claude while it is still working on the previous one.
   when they go. Each has a **Cancel** button until it is being sent.
 - When a queued message is sent it becomes an ordinary message in the
   conversation, followed by Claude's work on it.
-- With Claude idle and nothing queued, **Send** works as before.
+- With Claude idle and nothing queued, **Send** works as before, unless the
+  sandbox has stopped: then the message waits in the queue while the sandbox
+  resumes, and is sent when it is ready.
 
 ## When the queue waits
 
@@ -25,6 +27,7 @@ Claude while it is still working on the previous one.
 | You clicked **Stop** | Paused at once, however the turn then ends: nothing more is sent until you click **Resume queue** (or cancel the messages). |
 | The turn failed (Claude reported an error, or a queued message could not be sent) | Paused, so the rest does not run into the same problem. **Resume queue** sends the next one. |
 | The sandbox session ended | Kept, not paused: it goes on as soon as the sandbox runs again (**Resume** in the header, **Resume queue**, or a new message, which joins the end of the queue and resumes the sandbox like any message sent to a stopped sandbox). |
+| The sandbox could not be resumed | Kept and paused: the chat shows the error. **Resume queue** tries to resume the sandbox again. |
 | Mosso stopped or restarted | Kept in the database. After the restart Mosso catches up with the worker and goes on when Claude is done. |
 | The sandbox is gone or the workspace terminated | Kept, shown as **Not sent**. |
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"log"
 	"net/http"
 	"slices"
@@ -164,8 +163,10 @@ func (s *Server) dispatchQueue(ws *workspace) {
 
 // sendOrQueue starts a turn for the message if the workspace is free, and
 // queues it if Claude (or a publish) is busy or earlier messages are queued,
-// paused or not, so the order holds. A queued message is saved before the answer, and is
-// not queued if it cannot be.
+// paused or not, so the order holds. A message for a sandbox that has to be
+// resumed first is queued too: it is saved while the sandbox resumes, and
+// stays queued if that fails. A queued message is saved before the answer,
+// and is not queued if it cannot be.
 func (s *Server) sendOrQueue(w http.ResponseWriter, name string, token claude.Token, req messageRequest) {
 	ws, atts, ok := s.acceptMessage(w, name, req)
 	if !ok {
@@ -173,7 +174,8 @@ func (s *Server) sendOrQueue(w http.ResponseWriter, name string, token claude.To
 	}
 	for {
 		s.mu.Lock()
-		if s.busy[ws.Name] || len(ws.Queue) > 0 {
+		down := sandboxDownLocked(ws)
+		if s.busy[ws.Name] || len(ws.Queue) > 0 || down {
 			q := queuedMessage{ID: newQueueID(), Text: req.Prompt, Attachments: atts, Time: time.Now().UTC()}
 			ws.Queue = append(ws.Queue, q)
 			unsaved := ws.unsaved
@@ -186,14 +188,15 @@ func (s *Server) sendOrQueue(w http.ResponseWriter, name string, token claude.To
 				return
 			}
 			ws.chat.notify()
-			// Sending to a stopped sandbox resumes it, queued or not; connect
-			// then sends the queue. Otherwise, the workspace may have become
-			// free meanwhile.
-			resume := !s.busy[ws.Name] && ws.QueuePaused == "" && ws.sandboxState == sandboxStopped
+			// Sending to a stopped sandbox resumes it; connect then sends
+			// the queue. Otherwise the message keeps the running sandbox
+			// alive, and the workspace may have become free meanwhile.
+			resume := !s.busy[ws.Name] && ws.QueuePaused == "" && down
 			s.mu.Unlock()
 			if resume {
 				go s.resumeForQueue(ws)
 			} else {
+				go s.keepAlive(ws)
 				go s.dispatchQueue(ws)
 			}
 			writeJSON(w, http.StatusAccepted, map[string]string{"status": "queued", "id": q.ID})
@@ -273,7 +276,7 @@ func (s *Server) resumeQueue(w http.ResponseWriter, r *http.Request) {
 	}
 	ws.chat.notify()
 	snapshot := s.snapshotLocked(ws)
-	running := ws.sandboxState == sandboxRunning
+	running := !sandboxDownLocked(ws)
 	s.mu.Unlock()
 	if running {
 		go s.dispatchQueue(ws)
@@ -284,12 +287,26 @@ func (s *Server) resumeQueue(w http.ResponseWriter, r *http.Request) {
 }
 
 // resumeForQueue resumes a stopped sandbox so that the queued messages are
-// sent; connect sends them once the sandbox runs.
+// sent; connect sends them once the sandbox runs. If the sandbox cannot be
+// resumed, the messages stay queued and the queue pauses, so the user can
+// try again (resumeQueue) or cancel them.
 func (s *Server) resumeForQueue(ws *workspace) {
 	ctx, cancel := context.WithTimeout(s.ctx, resumeTimeout)
 	defer cancel()
-	if err := s.connect(ctx, ws); err != nil && !errors.Is(err, context.Canceled) {
-		log.Printf("workspace %s: resume the sandbox for the queue: %v", ws.Name, err)
-		s.addEntry(ws.chat, chatEntry{Type: "error", Text: "Could not resume the sandbox to send the queued messages: " + err.Error()})
+	err := s.connect(ctx, ws)
+	if err == nil || s.ctx.Err() != nil {
+		return // on a shutdown, the next start goes on with the queue
 	}
+	log.Printf("workspace %s: resume the sandbox for the queue: %v", ws.Name, err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if noSandbox(ws.sandboxState) != "" {
+		return // gone or terminated: the chat says so already
+	}
+	ws.chat.add(chatEntry{Type: "error", Text: "Could not resume the sandbox to send the queued messages: " + err.Error() + " They are kept in the queue: resume it to try again."})
+	// Not if another request resumed the sandbox meanwhile.
+	if sandboxDownLocked(ws) {
+		s.pauseQueueLocked(ws, queueFailed)
+	}
+	s.persistLocked(ws)
 }
