@@ -27,6 +27,7 @@ const state = {
   vercel: null, // GET /vercel/auth: whether sandboxes can be used at all
   settings: null, // GET /settings: the defaults for new workspaces and the models to choose from
   sections: [], // GET /sections: named groups of workspaces and their configuration
+  integrations: null, // GET /integrations: the providers and the connected accounts (never credentials)
   // Sections collapsed in the sidebar, by ID ("unsectioned" for that
   // group): a preference of this browser, kept in localStorage.
   collapsed: new Set(JSON.parse(localStorage.getItem("mosso.collapsedSections") || "[]")),
@@ -157,6 +158,7 @@ async function loadChecks() {
     api("GET", "/github/auth").catch((e) => ({ error: e.message })),
     api("GET", "/vercel/auth").catch(() => null),
     api("GET", "/settings").catch(() => null),
+    loadIntegrations(),
   ]);
   state.github = github;
   state.vercel = vercel;
@@ -180,6 +182,14 @@ async function loadChecks() {
     const envButton = h("button", { type: "button", class: "small check-action", text: "Change", onclick: openSettings });
     list.append(item("Sandbox", true, imageName(settings.default_image) + (settings.default_setup_script ? " · setup script" : ""), envButton));
     list.lastChild.title = "Default image and setup script for new workspaces";
+    // Only once this Mosso has something to connect.
+    const integ = state.integrations;
+    if (integ && (integ.providers.length || integ.connections.length)) {
+      const n = integ.connections.length;
+      const manage = h("button", { type: "button", class: "small check-action", text: "Manage", onclick: () => openSettings(true) });
+      list.append(item("Integrations", n > 0, n ? `${n} connected` : "none connected", manage));
+      list.lastChild.title = "External accounts connected in Settings, enabled per section or workspace";
+    }
   }
   ghItem.title = github.error || (github.expires_at ? "Token expires " + new Date(github.expires_at).toLocaleDateString() : "");
   if (ghOK && days !== null && days < 14) ghItem.querySelector(".check-detail").classList.add("soon");
@@ -249,7 +259,9 @@ async function submitGitHub(ev) {
 
 // ---------- settings for new workspaces ----------
 
-function openSettings() {
+// openSettings opens the Settings dialog; toIntegrations scrolls to its
+// Integrations part.
+function openSettings(toIntegrations) {
   const s = state.settings;
   if (!s) return;
   modelOptions($("settings-model"), s.default_model);
@@ -258,8 +270,15 @@ function openSettings() {
   $("settings-setup").value = s.default_setup_script || "";
   $("settings-error").classList.add("hidden");
   $("settings-submit").disabled = false;
+  $("integrations-error").classList.add("hidden");
+  renderIntegrationSettings();
   $("settings-dialog").showModal();
-  $("settings-model").focus();
+  if (toIntegrations === true) $("integrations-heading").scrollIntoView();
+  else $("settings-model").focus();
+  // Another page may have connected or revoked accounts meanwhile. Only
+  // then redraw, so a form being filled in is left alone.
+  const before = JSON.stringify(state.integrations);
+  loadIntegrations().then((now) => JSON.stringify(now) !== before && renderIntegrationSettings());
 }
 
 async function submitSettings(ev) {
@@ -279,6 +298,253 @@ async function submitSettings(ev) {
     err.textContent = e.message;
     err.classList.remove("hidden");
     $("settings-submit").disabled = false;
+  }
+}
+
+// ---------- integrations ----------
+
+async function loadIntegrations() {
+  const data = await api("GET", "/integrations").catch(() => null);
+  if (data) state.integrations = data;
+  return state.integrations;
+}
+
+const connections = () => (state.integrations && state.integrations.connections) || [];
+const providerOf = (conn) => Integrations.provider(state.integrations && state.integrations.providers, conn);
+
+function integrationsError(msg) {
+  const err = $("integrations-error");
+  err.textContent = msg || "";
+  err.classList.toggle("hidden", !msg);
+}
+
+// scopeBoxes builds a tick box for each scope; checked says which start
+// ticked. It returns the element and a function for the ticked IDs.
+function scopeBoxes(p, ids, checked) {
+  const boxes = ids.map((id) => [id, h("input", { type: "checkbox", checked: checked.includes(id) })]);
+  const el = h(
+    "div",
+    { class: "scope-list" },
+    ...boxes.map(([id, box]) => {
+      const scope = (p.scopes || []).find((x) => x.id === id);
+      return h("label", { class: "inline", title: (scope && scope.description) || "" }, box, scope ? scope.name : id, h("span", { class: "muted scope-id", text: scope ? id : "" }));
+    }),
+  );
+  return { el, ticked: () => boxes.filter(([, box]) => box.checked).map(([id]) => id) };
+}
+
+// renderIntegrationSettings fills the Integrations part of Settings: the
+// connected accounts, and a form to connect one for each provider.
+function renderIntegrationSettings() {
+  const data = state.integrations || { providers: [], connections: [], storage: "" };
+  $("integrations-storage").textContent = data.storage ? `Mosso keeps credentials in ${data.storage}, on the machine it runs on, not in its database.` : "";
+  // Without somewhere safe to keep credentials nothing can be connected:
+  // say why instead of offering forms that fail.
+  const locked = $("integrations-locked");
+  locked.textContent = data.storage_error ? `Accounts cannot be connected or used: ${data.storage_error}. Connected accounts can still be revoked.` : "";
+  locked.classList.toggle("hidden", !data.storage_error);
+  $("connections").replaceChildren(
+    ...data.connections.map((c) => {
+      const p = providerOf(c);
+      const scopes = Integrations.scopeNames(p, c.scopes).join(", ");
+      return h(
+        "li",
+        {},
+        h("span", { class: "conn-name", text: Integrations.connectionName(p, c), title: `Connected ${new Date(c.created_at).toLocaleString()}` }),
+        h("span", { class: "muted small-text conn-scopes", text: scopes, title: "Scopes: " + scopes }),
+        h("button", { type: "button", class: "small danger", text: "Revoke", onclick: (e) => revokeConnection(c, e.target) }),
+      );
+    }),
+  );
+  if (!data.connections.length) $("connections").append(h("li", { class: "muted", text: "No accounts are connected." }));
+  $("integration-providers").replaceChildren(...(data.storage_error ? [] : data.providers.map(providerForm)));
+  if (!data.providers.length) {
+    $("integration-providers").append(h("p", { class: "muted small-text", text: "This version of Mosso has no integration providers yet, so there is nothing to connect. GitHub, Claude and Vercel are configured separately (see the sidebar)." }));
+  }
+}
+
+// providerForm builds the form that connects an account of a provider. It
+// lives inside the Settings form, so Enter in a field connects instead of
+// submitting that.
+function providerForm(p) {
+  const inputs = (p.fields || []).map((f) => [f, h("input", { type: f.secret ? "password" : "text", autocomplete: f.secret ? "new-password" : "off", spellcheck: "false", autocapitalize: "off" })]);
+  const scopes = scopeBoxes(p, p.scopes.map((x) => x.id), p.scopes.map((x) => x.id));
+  const button = h("button", { type: "button", class: "primary small connect-button", text: "Connect" });
+  const connect = async () => {
+    integrationsError("");
+    const values = Object.fromEntries(inputs.map(([f, input]) => [f.id, input.value]));
+    const body = Integrations.connectBody(p, values, scopes.ticked());
+    if (!body.scopes.length) return integrationsError(`${p.name}: choose at least one scope.`);
+    button.disabled = true;
+    button.textContent = "Connecting…";
+    try {
+      await api("POST", "/integrations/connections", body);
+      await loadIntegrations();
+      renderIntegrationSettings(); // also clears the fields, secrets included
+      loadChecks();
+    } catch (e) {
+      integrationsError(`${p.name}: ${e.message}`);
+      button.disabled = false;
+      button.textContent = "Connect";
+    }
+  };
+  button.addEventListener("click", connect);
+  for (const [, input] of inputs) {
+    input.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      connect();
+    });
+  }
+  return h(
+    "details",
+    { class: "env-section" },
+    h("summary", { text: `Connect ${p.name}` }),
+    p.description ? h("p", { class: "muted small-text", text: p.description }) : null,
+    ...inputs.map(([f, input]) => h("label", {}, f.label, input, f.help ? h("span", { class: "muted small-text", text: f.help }) : null)),
+    h("p", { class: "small-text", text: "Scopes this connection may be given. Sections and workspaces then get all or some of them." }),
+    scopes.el,
+    button,
+  );
+}
+
+async function revokeConnection(conn, button) {
+  const name = Integrations.connectionName(providerOf(conn), conn);
+  if (!confirm(`Revoke ${name}?\n\nMosso deletes its stored credential, and every section and workspace loses access to this account at once. To use it again you have to connect it and enable it again.`)) return;
+  integrationsError("");
+  button.disabled = true;
+  try {
+    const res = await api("DELETE", "/integrations/connections/" + conn.id);
+    await loadIntegrations();
+    renderIntegrationSettings();
+    loadChecks();
+    if (res && res.warning) integrationsError(`${name}: ${res.warning}`);
+  } catch (e) {
+    integrationsError(`${name} was not revoked: ${e.message}`);
+    button.disabled = false;
+  }
+}
+
+// grantEditor builds one connection's controls: in the section dialog a
+// tick box (on or off), in the workspace dialog a menu that can also
+// follow the section. The scopes show while it is on. value() is what the
+// controls say, for Integrations.change.
+function grantEditor(row, forWorkspace, hasSection) {
+  const p = providerOf(row.connection);
+  const name = Integrations.connectionName(p, row.connection);
+  const scopes = scopeBoxes(p, row.connection.scopes, Integrations.startScopes(row, forWorkspace));
+  let toggle, head;
+  if (forWorkspace) {
+    toggle = h(
+      "select",
+      { class: "compact", "aria-label": name },
+      h("option", { value: "inherit", text: Integrations.inheritText(p, row, hasSection) }),
+      h("option", { value: "on", text: "On for this workspace" }),
+      h("option", { value: "off", text: "Off for this workspace" }),
+    );
+    toggle.value = Integrations.mode(row);
+    head = h("div", { class: "grant-head" }, h("span", { text: name }), toggle);
+  } else {
+    toggle = h("input", { type: "checkbox", checked: !!(row.section && row.section.enabled) });
+    head = h("label", { class: "inline" }, toggle, name);
+  }
+  const mode = () => (forWorkspace ? toggle.value : toggle.checked ? "on" : "off");
+  const sync = () => scopes.el.classList.toggle("hidden", mode() !== "on");
+  toggle.addEventListener("change", sync);
+  sync();
+  return { el: h("div", { class: "grant" }, head, scopes.el), row, name, mode, value: () => ({ mode: mode(), scopes: scopes.ticked() }) };
+}
+
+// grantChanges works out the requests that save a dialog's editors. It
+// throws if one of them cannot be saved, before anything is sent.
+function grantChanges(editors, forWorkspace) {
+  const out = [];
+  for (const ed of editors) {
+    const c = Integrations.change(ed.row, forWorkspace, ed.value());
+    if (c && c.error) throw new Error(`${ed.name}: ${c.error}`);
+    if (c) out.push({ ...c, connection: ed.row.connection.id });
+  }
+  return out;
+}
+
+async function saveGrants(base, changes) {
+  for (const c of changes) await api(c.method, `${base}/integrations/${c.connection}`, c.body);
+}
+
+// sectionEditors are the section dialog's integration editors.
+let sectionEditors = [];
+
+// fillSectionIntegrations shows the connected accounts in the section
+// dialog, with the section's grants (none for a new section).
+async function fillSectionIntegrations(sec) {
+  sectionEditors = [];
+  const box = $("section-integrations");
+  box.classList.toggle("hidden", !connections().length);
+  box.open = false;
+  $("section-integration-list").replaceChildren();
+  $("section-integrations-summary").textContent = "";
+  if (!connections().length) return;
+  let rows = Integrations.sectionRows(connections());
+  if (sec) {
+    try {
+      rows = (await api("GET", `/sections/${sec.id}/integrations`)).integrations;
+    } catch (e) {
+      $("section-integrations-summary").textContent = "· could not be loaded: " + e.message;
+      return;
+    }
+    if (editingSection !== sec) return; // the dialog moved on meanwhile
+  }
+  sectionEditors = rows.map((row) => grantEditor(row, false));
+  $("section-integration-list").replaceChildren(...sectionEditors.map((ed) => ed.el));
+  const update = () => {
+    const n = sectionEditors.filter((ed) => ed.mode() === "on").length;
+    $("section-integrations-summary").textContent = n ? `· ${n} on` : "· none on";
+  };
+  $("section-integration-list").onchange = update;
+  update();
+}
+
+// wsEditors are the workspace integrations dialog's editors.
+let wsEditors = [];
+
+async function openWorkspaceIntegrations() {
+  const ws = state.ws;
+  if (!ws) return;
+  const err = $("ws-integrations-error");
+  err.classList.add("hidden");
+  $("ws-integrations-submit").disabled = false;
+  wsEditors = [];
+  $("ws-integration-list").replaceChildren();
+  const sec = state.sections.find((x) => x.id === ws.section_id);
+  $("ws-integrations-help").textContent =
+    (sec ? `This workspace follows its section, ${sec.name}, unless you choose otherwise here.` : "This workspace has no section, so an integration is off unless you switch it on here.") +
+    " A choice made here stays with the workspace if it moves or its section changes. Changes take effect at once; Claude's sandbox never gets a credential.";
+  $("ws-integrations-dialog").showModal();
+  try {
+    const data = await api("GET", wsPath(ws.name) + "/integrations");
+    if (!state.ws || state.ws.name !== ws.name) return;
+    wsEditors = data.integrations.map((row) => grantEditor(row, true, !!data.section_id));
+    $("ws-integration-list").replaceChildren(...wsEditors.map((ed) => ed.el));
+    if (!wsEditors.length) $("ws-integration-list").append(h("p", { class: "muted", text: "No accounts are connected. Connect one in Settings." }));
+  } catch (e) {
+    err.textContent = e.message;
+    err.classList.remove("hidden");
+  }
+}
+
+async function submitWorkspaceIntegrations(ev) {
+  ev.preventDefault();
+  const ws = state.ws;
+  const err = $("ws-integrations-error");
+  err.classList.add("hidden");
+  $("ws-integrations-submit").disabled = true;
+  try {
+    await saveGrants(wsPath(ws.name), grantChanges(wsEditors, true));
+    $("ws-integrations-dialog").close();
+  } catch (e) {
+    err.textContent = e.message;
+    err.classList.remove("hidden");
+    $("ws-integrations-submit").disabled = false;
   }
 }
 
@@ -317,6 +583,7 @@ async function openSection(sec) {
   $("section-error").classList.add("hidden");
   setSectionBusy(false);
   if (start.repo) loadBranches(start.repo, "section-branch-options", "section-base");
+  fillSectionIntegrations(sec);
   $("section-dialog").showModal();
   $("section-name").focus();
   if (!state.repos) {
@@ -368,8 +635,11 @@ async function submitSection(ev) {
     instructions: $("section-instructions").value,
   };
   try {
+    // Checked first, so a section is not saved with half its dialog.
+    const grants = grantChanges(sectionEditors, false);
     const sec = editingSection ? await api("PATCH", "/sections/" + editingSection.id, body) : await api("POST", "/sections", body);
     editingSection = sec;
+    await saveGrants("/sections/" + sec.id, grants);
     await setDefaultSection(sec.id);
     $("section-dialog").close();
     await refreshList();
@@ -629,6 +899,7 @@ function renderHeader() {
   instr.classList.toggle("hidden", !ws.instructions);
   instr.title = ws.instructions ? "Agent instructions, added to Claude's system prompt on every turn:\n\n" + ws.instructions : "";
   renderSectionSelect(ws);
+  $("ws-integrations").classList.toggle("hidden", !connections().length);
   const status = $("ws-status");
   status.textContent = statusLabel(ws);
   status.className = "status " + ws.status;
@@ -1983,6 +2254,9 @@ function init() {
     $(id).addEventListener("change", updateCreateSummary);
   }
   $("ws-section").addEventListener("change", moveWorkspace);
+  $("ws-integrations").addEventListener("click", openWorkspaceIntegrations);
+  $("ws-integrations-form").addEventListener("submit", submitWorkspaceIntegrations);
+  $("ws-integrations-cancel").addEventListener("click", () => $("ws-integrations-dialog").close());
   $("section-form").addEventListener("submit", submitSection);
   $("section-cancel").addEventListener("click", () => $("section-dialog").close());
   $("section-duplicate").addEventListener("click", duplicateSection);

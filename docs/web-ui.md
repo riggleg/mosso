@@ -171,8 +171,10 @@ These come in addition to the endpoints in [github.md](github.md) and
 [claude-code.md](claude-code.md), which the UI also uses (`POST /workspaces`,
 `POST …/pull-request`, `DELETE /workspaces/{name}`, `GET /claude/auth`,
 `GET /github/auth`, `POST /github/auth`) [models.md](models.md)
-(`GET /settings`, `POST /settings`) and [sections.md](sections.md#api)
-(`/sections`, `POST /workspaces/{name}/section`).
+(`GET /settings`, `POST /settings`), [sections.md](sections.md#api)
+(`/sections`, `POST /workspaces/{name}/section`) and
+[integrations.md](integrations.md#api) (`/integrations`,
+`/sections/{id}/integrations`, `/workspaces/{name}/integrations`).
 
 | Method & path                              | Description |
 | ------------------------------------------ | ----------- |

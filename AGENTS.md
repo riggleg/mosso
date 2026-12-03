@@ -19,6 +19,7 @@ Mosso is an experimental, self-hosted Go coding-agent orchestrator. The goal is 
 - `internal/vercel/` — Vercel Sandbox integration.
 - `internal/claude/` — Claude Code CLI integration (headless runs in a sandbox, subscription token handling).
 - `internal/github/` — GitHub integration (clone into a sandbox, publish changes as a pull request via the REST API, token handling).
+- `internal/integration/` — the integration framework: the provider interface, the authorization interface every provider gets credentials through, and host-side credential storage (`docs/integrations.md`). No provider yet; the HTTP API and persistence are in `internal/server/integrations.go`.
 - `internal/keychain/` — macOS Keychain storage for Mosso's tokens.
 - `docs/` — architecture notes, MUP scope, and setup instructions (`docs/history.md` covers the database and workspace history).
 

@@ -53,6 +53,16 @@ data in public issues. Contact the repository owner privately before disclosure.
   from, and can only fast-forward that workspace's own `mosso/*` branches;
   no force push, merge or branch deletion is possible through them. See
   [docs/agent-github.md](docs/agent-github.md#security).
+- Credentials of integration connections (external accounts connected in
+  Settings) are stored on the Mosso host only: in the macOS Keychain, or
+  elsewhere in files encrypted with AES-256-GCM under a key supplied at start
+  (`MOSSO_SECRETS_KEY` or `MOSSO_SECRETS_KEY_FILE`), which must be kept
+  outside Mosso's data directory. Without a key nothing is stored: there is no
+  unencrypted fallback. They are never in the database, API responses or a
+  sandbox.
+  Provider code gets one only through the authorization interface, for a
+  workspace and scope the user enabled; revoking a connection deletes it. See
+  [docs/integrations.md](docs/integrations.md).
 - If a credential is exposed, **revoke or rotate it immediately**. Removing it
   from a subsequent commit does not make the exposure safe.
 
