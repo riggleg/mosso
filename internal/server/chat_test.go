@@ -495,3 +495,27 @@ func TestChatLogIsBounded(t *testing.T) {
 		t.Fatalf("got %d notices, want one", notices)
 	}
 }
+
+// A chat's activity is its latest entry that is not Claude's own event, so
+// the sidebar's order does not change with every step of a turn.
+func TestChatActivityIgnoresClaudeEvents(t *testing.T) {
+	c := newChat()
+	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	c.add(chatEntry{Type: "user", Text: "hi", Time: t0})
+	c.add(chatEntry{Type: "claude", Event: &claude.Event{Text: "working"}, Time: t0.Add(time.Minute)})
+	if !c.activeAt.Equal(t0) {
+		t.Fatalf("activeAt = %v after a Claude event, want %v", c.activeAt, t0)
+	}
+	done := t0.Add(2 * time.Minute)
+	c.add(chatEntry{Type: "result", Time: done})
+	if !c.activeAt.Equal(done) {
+		t.Fatalf("activeAt = %v after the turn ended, want %v", c.activeAt, done)
+	}
+
+	// Loading a chat from the database works it out again.
+	loaded := newChat()
+	loaded.load(c.entries)
+	if !loaded.activeAt.Equal(done) {
+		t.Fatalf("activeAt = %v after load, want %v", loaded.activeAt, done)
+	}
+}

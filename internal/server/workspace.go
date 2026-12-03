@@ -79,6 +79,11 @@ type workspace struct {
 	// while the sandbox is stopped.
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
 	CreatedAt time.Time `json:"created_at"`
+	// ActiveAt is when the workspace last saw activity: a message, the
+	// end of a turn, a push or a notice (see chat.noteActivity), or its
+	// creation until then. The sidebar lists the most recent first.
+	// Computed by snapshotLocked.
+	ActiveAt time.Time `json:"active_at"`
 	// ArchivedAt is set while the workspace is archived: still readable,
 	// but listed apart from the rest of the history.
 	ArchivedAt time.Time `json:"archived_at,omitzero"`
@@ -165,6 +170,10 @@ func (s *Server) snapshotLocked(ws *workspace) workspace {
 	}
 	c.SandboxState = ws.sandboxState
 	c.Unsaved = ws.unsaved
+	c.ActiveAt = ws.chat.activeAt
+	if c.ActiveAt.IsZero() {
+		c.ActiveAt = ws.CreatedAt
+	}
 	expired := !ws.ExpiresAt.IsZero() && time.Now().After(ws.ExpiresAt)
 	switch {
 	case ws.creating:

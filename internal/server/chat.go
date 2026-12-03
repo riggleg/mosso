@@ -55,6 +55,21 @@ type chat struct {
 	// unloaded says entries has not been read from the database yet: the
 	// chat of a terminated workspace is only loaded when it is opened.
 	unloaded bool
+	// activeAt is when the conversation last moved: the time of the latest
+	// entry that is not Claude's own activity (see noteActivity). Zero if
+	// there is none.
+	activeAt time.Time
+}
+
+// noteActivity records an entry as the chat's latest activity, which the
+// sidebar orders workspaces by. Claude's own events do not count: a
+// workspace moves up when a message is sent and when its turn ends, not
+// with every step of a turn, so two that work at once do not keep
+// swapping places.
+func (c *chat) noteActivity(e chatEntry) {
+	if e.Type != "claude" && e.Time.After(c.activeAt) {
+		c.activeAt = e.Time
+	}
 }
 
 func newChat() *chat { return &chat{changed: make(chan struct{})} }
@@ -71,6 +86,7 @@ func (c *chat) load(entries []chatEntry) {
 	c.size, c.full = 0, false
 	for _, e := range entries {
 		c.size += entrySize(e)
+		c.noteActivity(e)
 	}
 	c.full = c.size >= maxChatBytes
 }
@@ -111,6 +127,7 @@ func (c *chat) append(e chatEntry) *chatEntry {
 		e.Time = time.Now().UTC()
 	}
 	c.entries = append(c.entries, e)
+	c.noteActivity(e)
 	if c.persist != nil {
 		c.persist()
 	}

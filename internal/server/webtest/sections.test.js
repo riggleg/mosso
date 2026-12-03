@@ -17,11 +17,27 @@ test("workspaces are grouped under their sections, in order", () => {
   assert.deepStrictEqual(
     g.sections.map((s) => [s.section.name, s.workspaces.map((w) => w.name)]),
     [
-      ["Perx API", ["a", "d"]],
+      ["Perx API", ["d", "a"]],
       ["Perx API Layer 6", ["c"]],
     ],
   );
   assert.deepStrictEqual(g.unsectioned.map((w) => w.name), ["b"]);
+});
+
+test("workspaces are listed by their most recent activity first", () => {
+  const g = Sections.group(
+    [
+      ws("a", { section_id: 1, active_at: "2026-05-03T00:00:00Z" }),
+      ws("b", { section_id: 1, active_at: "2026-05-01T00:00:00Z" }),
+      ws("c", { section_id: 1, active_at: "2026-05-02T00:00:00Z" }),
+      ws("d", { active_at: "2026-05-01T00:00:00Z" }),
+      ws("e", { active_at: "2026-05-04T00:00:00Z" }),
+      ws("f", { active_at: "2026-05-01T00:00:00Z" }),
+    ],
+    [perx],
+  );
+  assert.deepStrictEqual(g.sections[0].workspaces.map((w) => w.name), ["a", "c", "b"]);
+  assert.deepStrictEqual(g.unsectioned.map((w) => w.name), ["e", "f", "d"]);
 });
 
 test("empty sections are listed; unknown sections fall back to Unsectioned", () => {

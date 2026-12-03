@@ -11,7 +11,7 @@ const Sections = (() => {
   const FIELDS = ["repo", "base", "model", "image", "setup_script", "instructions"];
 
   // group splits workspaces for the sidebar. Workspaces with a sandbox are
-  // listed under their section (oldest first, as created), or under
+  // listed under their section (most recent activity first), or under
   // "Unsectioned" if they have none or their section is not known; every
   // section is listed, even an empty one. Terminated workspaces go to the
   // history and archived ones apart (both newest first), whatever their
@@ -27,6 +27,11 @@ const Sections = (() => {
         (g ? g.workspaces : out.unsectioned).push(w);
       }
     }
+    // Newest first, then by activity; the sort is stable, so workspaces
+    // active at the same time (or without a time) stay newest first.
+    const recent = (a, b) => (Date.parse(b.active_at) || 0) - (Date.parse(a.active_at) || 0);
+    for (const g of out.sections) g.workspaces.reverse().sort(recent);
+    out.unsectioned.reverse().sort(recent);
     out.history.reverse();
     out.archived.reverse();
     return out;
