@@ -185,6 +185,15 @@ CREATE TABLE integration_resources (   -- migration 7; what the user selected fo
     added_at      TEXT NOT NULL,
     PRIMARY KEY (connection_id, resource_id)
 );
+CREATE TABLE integration_grant_resources ( -- migration 8; which selected resources a grant gives; none without rows
+    connection_id INTEGER NOT NULL,
+    section_id    INTEGER REFERENCES sections (id) ON DELETE CASCADE,
+    workspace_id  TEXT REFERENCES workspaces (id) ON DELETE CASCADE,
+    resource_id   TEXT NOT NULL,
+    access        TEXT NOT NULL CHECK (access IN ('read', 'write')),
+    CHECK ((section_id IS NULL) <> (workspace_id IS NULL)),
+    FOREIGN KEY (connection_id, resource_id) REFERENCES integration_resources (connection_id, resource_id) ON DELETE CASCADE
+);
 ```
 
 `model`, `image`, `setup_script` and `instructions` are set when the

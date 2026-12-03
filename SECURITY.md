@@ -66,8 +66,10 @@ data in public issues. Contact the repository owner privately before disclosure.
 - Google (Drive and Sheets): Mosso stores an OAuth refresh token as such a
   credential and keeps access tokens in memory. Claude's Google tools run on
   the Mosso server; every call is checked against the workspace that owns
-  the sandbox it came from and against the files the user selected for the
-  connection (read-only or read/write) before Google is asked. The token
+  the sandbox it came from and against the files the user gave that
+  workspace or its section (read-only or read/write, none by default, never
+  more than selected for the connection) before Google is asked. Sheet
+  values are written RAW: agents cannot have Google evaluate a formula. The token
   itself can reach the account's whole Drive (`drive.readonly` or `drive`):
   the per-file restriction is Mosso's, not Google's. See
   [docs/google.md](docs/google.md).

@@ -21,7 +21,8 @@ import (
 // The agent's Google tools. Each call names a file by ID; the ID is the
 // agent's, so nothing is asked of Google before access has decided that
 // this workspace may use the account for this kind of action and that the
-// file is one the user selected, with write access if it is to change.
+// file is one the user allowed for this workspace, with write access if it
+// is to change.
 // That check is made for every call, from the database as it is then: a
 // file unselected, an integration switched off or an account revoked stops
 // the next call.
@@ -58,14 +59,14 @@ type toolArgs struct {
 	Range         string  `json:"range"`
 	Render        string  `json:"render"`
 	Values        [][]any `json:"values"`
-	Formulas      bool    `json:"formulas"`
 }
 
 // access is the check every tool starts with: it returns the credential
 // only if the workspace may use a Google connection for the kind of action
-// (the scope its section or it was granted) and the file is selected for
-// that connection, read/write if write. workspace is the one the call came
-// from; connection and id are the agent's.
+// (the scope its section or it was granted) and the file is one of that
+// connection's that its section or it was given, read/write if write.
+// workspace is the one the call came from; connection and id are the
+// agent's.
 func (p *Provider) access(ctx context.Context, workspace string, connection int64, id string, write bool) (*integration.Authorization, integration.Resource, error) {
 	if !fileID.MatchString(id) {
 		return nil, integration.Resource{}, fmt.Errorf("%q is not a Google Drive file ID; use an ID from %s", id, worker.ToolGoogleListFiles)
@@ -127,7 +128,8 @@ func (p *Provider) CallTool(ctx context.Context, workspace, name string, raw []b
 	return nil, fmt.Errorf("unknown tool %q", name)
 }
 
-// listFiles returns the selection: what this workspace may use, and how.
+// listFiles returns what this workspace may use, and how: the files its
+// grant gives, not the connection's whole selection.
 // It asks Google nothing.
 func (p *Provider) listFiles(ctx context.Context, workspace string, a toolArgs) (any, error) {
 	req := integration.Request{Workspace: workspace, Provider: ProviderID, Scope: ScopeRead, Connection: a.Connection}
@@ -159,7 +161,7 @@ func (p *Provider) listFiles(ctx context.Context, workspace string, a toolArgs) 
 	}
 	out := map[string]any{"connection": map[string]any{"id": auth.Connection.ID, "account": auth.Connection.Label}, "files": files}
 	if len(files) == 0 {
-		out["note"] = "The user has not selected any file this workspace can use. They select files for the Google account in Mosso's Settings."
+		out["note"] = "The user has not allowed this workspace to use any file. They choose the files for a section or a workspace in Mosso."
 	}
 	return out, nil
 }
@@ -403,12 +405,12 @@ func (p *Provider) sheetsWrite(ctx context.Context, workspace string, a toolArgs
 	if err != nil {
 		return nil, err
 	}
-	// As given, unless the agent asks Google to parse them: a formula is
-	// evaluated by Google with the spreadsheet's own reach.
-	input := "RAW"
-	if a.Formulas {
-		input = "USER_ENTERED"
-	}
+	// Always as given, never parsed: a string that starts with "=" is
+	// stored as text, not as a formula. A formula would be evaluated by
+	// Google with the spreadsheet's own reach (other spreadsheets linked to
+	// it, the web), which no grant here could bound, so the agent is given
+	// no way to have one evaluated.
+	const input = "RAW"
 	type updated struct {
 		Range   string `json:"updatedRange"`
 		Rows    int    `json:"updatedRows"`

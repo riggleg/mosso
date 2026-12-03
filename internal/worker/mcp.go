@@ -22,7 +22,7 @@ var mcpVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 // mcpInstructions are given to Claude Code when it connects.
 const mcpInstructions = "Mosso's tools. Mosso runs them on its own server, never in the sandbox, which has no GitHub or Google credentials. " +
 	"GitHub tools (github_*, name_workspace): for this workspace's repository only. Commit before pushing; push before creating a pull request. " +
-	"Google tools (google_*): for the Google Drive files and spreadsheets the user selected in Mosso's Settings, if Google is enabled for this workspace; start with google_drive_list_files."
+	"Google tools (google_*): for the Google Drive files and spreadsheets the user allowed this workspace to use; start with google_drive_list_files."
 
 type rpcMessage struct {
 	JSONRPC string          `json:"jsonrpc"`

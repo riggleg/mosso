@@ -70,9 +70,9 @@ test("a section's editor only sends what changed", () => {
   const change = (r, mode, scopes) => Integrations.change(r, false, { mode, scopes: scopes || [] });
   assert.strictEqual(change(row(), "off"), null);
   assert.strictEqual(change(row(on("issues:read")), "on", ["issues:read"]), null);
-  assert.deepStrictEqual(change(row(), "on", ["issues:write", "issues:read"]), { method: "POST", body: { enabled: true, scopes: ["issues:read", "issues:write"] } });
-  assert.deepStrictEqual(change(row(on("issues:read")), "on", ["issues:write"]), { method: "POST", body: { enabled: true, scopes: ["issues:write"] } });
-  assert.deepStrictEqual(change(row(on("issues:read")), "off"), { method: "POST", body: { enabled: false, scopes: [] } });
+  assert.deepStrictEqual(change(row(), "on", ["issues:write", "issues:read"]), { method: "POST", body: { enabled: true, scopes: ["issues:read", "issues:write"], resources: [] } });
+  assert.deepStrictEqual(change(row(on("issues:read")), "on", ["issues:write"]), { method: "POST", body: { enabled: true, scopes: ["issues:write"], resources: [] } });
+  assert.deepStrictEqual(change(row(on("issues:read")), "off"), { method: "POST", body: { enabled: false, scopes: [], resources: [] } });
   assert.ok(change(row(), "on", []).error);
   // Scopes the connection does not have are never sent.
   assert.ok(change(row(), "on", ["admin"]).error);
@@ -84,14 +84,14 @@ test("a workspace's editor sets, changes and removes its override", () => {
   assert.strictEqual(change(row(section), "inherit"), null);
   assert.deepStrictEqual(change(row(section, off), "inherit"), { method: "DELETE" });
   // Off is an override, even when the section is off too.
-  assert.deepStrictEqual(change(row(section), "off"), { method: "POST", body: { enabled: false, scopes: [] } });
-  assert.deepStrictEqual(change(row(), "off"), { method: "POST", body: { enabled: false, scopes: [] } });
+  assert.deepStrictEqual(change(row(section), "off"), { method: "POST", body: { enabled: false, scopes: [], resources: [] } });
+  assert.deepStrictEqual(change(row(), "off"), { method: "POST", body: { enabled: false, scopes: [], resources: [] } });
   assert.strictEqual(change(row(section, off), "off"), null);
   // On with the section's scopes is still an override: it stays when the
   // section changes.
-  assert.deepStrictEqual(change(row(section), "on", ["issues:read"]), { method: "POST", body: { enabled: true, scopes: ["issues:read"] } });
+  assert.deepStrictEqual(change(row(section), "on", ["issues:read"]), { method: "POST", body: { enabled: true, scopes: ["issues:read"], resources: [] } });
   assert.strictEqual(change(row(section, on("issues:read")), "on", ["issues:read"]), null);
-  assert.deepStrictEqual(change(row(section, off), "on", ["issues:write"]), { method: "POST", body: { enabled: true, scopes: ["issues:write"] } });
+  assert.deepStrictEqual(change(row(section, off), "on", ["issues:write"]), { method: "POST", body: { enabled: true, scopes: ["issues:write"], resources: [] } });
   assert.ok(change(row(section), "on", []).error);
 });
 
@@ -132,13 +132,13 @@ test("coming back from a sign-in says what happened", () => {
 });
 
 test("a connection's files are summarised, and nothing selected means nothing reachable", () => {
-  assert.match(Integrations.resourceSummary(google, []), /No files selected yet: agents cannot reach anything/);
+  assert.match(Integrations.resourceSummary(google, []), /No files selected yet: nothing in this account can be given/);
   assert.match(Integrations.resourceSummary({}, undefined), /No resources selected yet/);
   const files = [
     { id: "a", name: "Budget", access: "write" },
     { id: "b", name: "Roadmap", access: "read" },
   ];
-  assert.match(Integrations.resourceSummary(google, files), /^2 selected, 1 of them read and write\. Agents reach nothing else/);
+  assert.match(Integrations.resourceSummary(google, files), /^2 selected, 1 of them read and write\. This is the most any section or workspace can be given: each gets none of them until you choose/);
   assert.strictEqual(Integrations.accessName("read"), "Read only");
   assert.strictEqual(Integrations.accessName("write"), "Read and write");
   assert.strictEqual(Integrations.accessName(undefined), "Read only");
@@ -158,4 +158,67 @@ test("search results say which files are selected already", () => {
   const out = Integrations.searchResults([{ id: "a", name: "Budget" }, { id: "c", name: "Plan" }], [{ id: "a", name: "Budget", access: "read" }]);
   assert.deepStrictEqual(out.map((r) => [r.id, r.selected]), [["a", true], ["c", false]]);
   assert.deepStrictEqual(Integrations.searchResults(undefined, undefined), []);
+});
+
+const gconn = { id: 9, provider: "google", label: "ada@example.com", scopes: ["files:read", "files:write"] };
+const selection = [
+  { id: "budget", name: "Budget", kind: "spreadsheet", access: "write" },
+  { id: "roadmap", name: "Roadmap", kind: "document", access: "read" },
+  { id: "notes", name: "notes.txt", kind: "file", access: "write" },
+];
+const gon = (scopes, resources) => ({ enabled: true, scopes, resources });
+const grow = (section, workspace) => ({ connection: gconn, section: section || null, workspace: workspace || null, resources: selection });
+
+test("a grant gives no file until one is chosen", () => {
+  assert.deepStrictEqual(Integrations.startResources(grow(), false), {});
+  assert.deepStrictEqual(Integrations.startResources(grow(), true), {});
+  const choices = Integrations.resourceChoices(selection, {});
+  assert.deepStrictEqual(choices.map((c) => c.value), ["none", "none", "none"]);
+  // Enabling Google without choosing files sends an empty list: no access.
+  assert.deepStrictEqual(Integrations.change(grow(), false, { mode: "on", scopes: ["files:read"], resources: {} }), { method: "POST", body: { enabled: true, scopes: ["files:read"], resources: [] } });
+});
+
+test("a file can be given no more access than the connection has", () => {
+  const choices = Integrations.resourceChoices(selection, { budget: "write", roadmap: "write", gone: "write" });
+  assert.deepStrictEqual(choices.map((c) => [c.id, c.options, c.value]), [
+    ["budget", ["none", "read", "write"], "write"],
+    ["roadmap", ["none", "read"], "read"],
+    ["notes", ["none", "read", "write"], "none"],
+  ]);
+  assert.deepStrictEqual(Integrations.grantResources(selection, { budget: "write", roadmap: "write", notes: "none", gone: "read" }), [
+    { id: "budget", access: "write" },
+    { id: "roadmap", access: "read" },
+  ]);
+  assert.strictEqual(Integrations.choiceName("none"), "No access");
+  assert.strictEqual(Integrations.choiceName("write"), "Read and write");
+});
+
+test("a workspace starts from its section's files, and its own replace them", () => {
+  const section = gon(["files:read"], [{ id: "roadmap", access: "read" }]);
+  assert.deepStrictEqual(Integrations.startResources(grow(section), true), { roadmap: "read" });
+  const own = gon(["files:read", "files:write"], [{ id: "budget", access: "write" }]);
+  assert.deepStrictEqual(Integrations.startResources(grow(section, own), true), { budget: "write" });
+  assert.deepStrictEqual(Integrations.startResources(grow(section, { enabled: false, scopes: [], resources: [] }), true), { roadmap: "read" });
+});
+
+test("changing only the files of a grant is a change; the same files are not", () => {
+  const section = gon(["files:read"], [{ id: "roadmap", access: "read" }]);
+  const same = { mode: "on", scopes: ["files:read"], resources: { roadmap: "read", budget: "none" } };
+  assert.strictEqual(Integrations.change(grow(section), false, same), null);
+  assert.deepStrictEqual(Integrations.change(grow(section), false, { ...same, resources: { roadmap: "read", budget: "read" } }), {
+    method: "POST",
+    body: { enabled: true, scopes: ["files:read"], resources: [{ id: "budget", access: "read" }, { id: "roadmap", access: "read" }] },
+  });
+  assert.deepStrictEqual(Integrations.change(grow(section), false, { ...same, resources: {} }).body.resources, []);
+  // The editor of a section that does not exist yet loads the selection itself.
+  const fresh = { connection: gconn, section: null };
+  assert.deepStrictEqual(Integrations.change(fresh, false, { mode: "on", scopes: ["files:read"], resources: { notes: "write" } }, selection).body.resources, [{ id: "notes", access: "write" }]);
+  assert.deepStrictEqual(Integrations.change(fresh, false, { mode: "on", scopes: ["files:read"], resources: { notes: "write" } }).body.resources, []);
+});
+
+test("what a grant gives says how many files", () => {
+  assert.strictEqual(Integrations.describe(google, { enabled: true, scopes: ["files:read"], resources: [] }), "on: Read selected files · no files");
+  assert.strictEqual(Integrations.describe(google, { enabled: true, scopes: ["files:read"], resources: [{ id: "a", access: "read" }] }), "on: Read selected files · 1 file");
+  assert.strictEqual(Integrations.describe(google, { enabled: true, scopes: ["files:read"], resources: [{ id: "a", access: "read" }, { id: "b", access: "write" }] }), "on: Read selected files · 2 files");
+  assert.strictEqual(Integrations.describe(tracker, { enabled: true, scopes: ["issues:read"] }), "on: Read issues");
 });

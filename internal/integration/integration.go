@@ -67,6 +67,12 @@ type Info struct {
 	// is what the UI calls them ("files").
 	Resources    bool   `json:"resources,omitempty"`
 	ResourceNoun string `json:"resource_noun,omitempty"`
+	// OneConnectionPerAccount says an account (told apart by its label) has
+	// at most one connection: connecting it again replaces the credential
+	// of the connection it has, which keeps its resources and grants. For
+	// services where a second credential for the same account is not
+	// independent of the first (revoking one can revoke both).
+	OneConnectionPerAccount bool `json:"one_connection_per_account,omitempty"`
 	// Unavailable says why accounts cannot be connected at the moment (for
 	// example: no OAuth client is configured), for the user; "" if they
 	// can.
@@ -273,9 +279,10 @@ const (
 )
 
 // Resource is one thing of a connected account (a file, a spreadsheet)
-// that the user selected for Mosso to use, and how. A connection of a
-// provider with Info.Resources reaches nothing else: see
-// Authorization.Resource.
+// that the user selected for Mosso to use, and how. The selection is the
+// most a connection of a provider with Info.Resources can reach; a
+// workspace reaches the part of it that its grant gives (Grant.Resources,
+// Authorization.Resource).
 type Resource struct {
 	// ID identifies the resource to the service.
 	ID string `json:"id"`

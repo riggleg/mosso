@@ -97,6 +97,10 @@ func TestResolve(t *testing.T) {
 		if tc.want.Scopes == nil {
 			tc.want.Scopes = []string{}
 		}
+		if got.Resources == nil || len(got.Resources) != 0 {
+			t.Errorf("%s: Resources = %#v; a grant that names none gives none, as []", tc.name, got.Resources)
+		}
+		tc.want.Resources = []ResourceGrant{}
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: got %+v, want %+v", tc.name, got, tc.want)
 		}
@@ -470,5 +474,70 @@ func TestSelectNamesTheChoices(t *testing.T) {
 	}, Request{Provider: "drive", Scope: "files:read"})
 	if !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "3 (ada@example.com), 5 (work@example.com)") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// TestGrantResources: a grant gives the resources it names, and only
+// while it is the one that decides and is enabled; what they amount to
+// never exceeds the connection's selection.
+func TestGrantResources(t *testing.T) {
+	conn := []string{"read", "write"}
+	rw := func(id, access string) ResourceGrant { return ResourceGrant{ID: id, Access: access} }
+	section := &Grant{Enabled: true, Scopes: conn, Resources: []ResourceGrant{rw("a", AccessWrite), rw("b", AccessRead)}}
+	if got := Resolve(conn, section, nil).Resources; !reflect.DeepEqual(got, section.Resources) {
+		t.Fatalf("the section's resources = %+v", got)
+	}
+	// The workspace's grant decides alone: its files, not the section's
+	// and not both.
+	own := &Grant{Enabled: true, Scopes: []string{"read"}, Resources: []ResourceGrant{rw("c", AccessRead)}}
+	if got := Resolve(conn, section, own).Resources; !reflect.DeepEqual(got, own.Resources) {
+		t.Fatalf("the workspace's resources = %+v", got)
+	}
+	if got := Resolve(conn, section, &Grant{Enabled: true, Scopes: conn}).Resources; len(got) != 0 {
+		t.Fatalf("a workspace grant without resources gives %+v", got)
+	}
+	for name, a := range map[string]Access{
+		"switched off by the workspace": Resolve(conn, section, &Grant{}),
+		"a disabled grant":              Resolve(conn, &Grant{Scopes: conn, Resources: section.Resources}, nil),
+		"no usable scope":               Resolve(conn, &Grant{Enabled: true, Scopes: []string{"admin"}, Resources: section.Resources}, nil),
+	} {
+		if a.Enabled || len(a.Resources) != 0 {
+			t.Errorf("%s gives %+v", name, a)
+		}
+	}
+
+	selection := []Resource{{ID: "a", Name: "A", Access: AccessRead}, {ID: "b", Name: "B", Access: AccessWrite}, {ID: "c", Name: "C", Access: AccessWrite}, {ID: "x", Name: "X", Access: "admin"}}
+	got := Effective(selection, []ResourceGrant{rw("b", AccessRead), rw("a", AccessWrite), rw("gone", AccessWrite), rw("x", AccessRead), rw("c", "admin")})
+	want := []Resource{{ID: "a", Name: "A", Access: AccessRead}, {ID: "b", Name: "B", Access: AccessRead}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Effective = %+v, want %+v", got, want)
+	}
+	if got := Effective(selection, []ResourceGrant{rw("c", AccessWrite)}); len(got) != 1 || got[0].Access != AccessWrite {
+		t.Fatalf("Effective = %+v", got)
+	}
+	if got := Effective(selection, nil); got == nil || len(got) != 0 {
+		t.Fatalf("no grant gives %#v", got)
+	}
+	if got := Effective(nil, []ResourceGrant{rw("a", AccessWrite)}); len(got) != 0 {
+		t.Fatalf("nothing selected, but %+v is given", got)
+	}
+
+	norm, err := NormalizeResources([]ResourceGrant{rw("c", AccessWrite), rw("a", AccessRead)}, selection)
+	if err != nil || !reflect.DeepEqual(norm, []ResourceGrant{rw("a", AccessRead), rw("c", AccessWrite)}) {
+		t.Fatalf("NormalizeResources = %+v, %v", norm, err)
+	}
+	if norm, err = NormalizeResources(nil, selection); err != nil || norm == nil || len(norm) != 0 {
+		t.Fatalf("NormalizeResources(nil) = %#v, %v", norm, err)
+	}
+	for name, bad := range map[string][]ResourceGrant{
+		"more than the selection allows": {rw("a", AccessWrite)},
+		"not selected":                   {rw("gone", AccessRead)},
+		"named twice":                    {rw("b", AccessRead), rw("b", AccessWrite)},
+		"no such access":                 {rw("b", "admin")},
+		"no access":                      {rw("b", "")},
+	} {
+		if _, err := NormalizeResources(bad, selection); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

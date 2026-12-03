@@ -594,13 +594,42 @@ func (st *store) grants(sectionID int64, workspace string) (bySection, byWorkspa
 		if g.Scopes, err = parseScopes(scopes); err != nil {
 			return nil, nil, err
 		}
+		g.Resources = []integration.ResourceGrant{}
 		if forSection {
 			bySection[id] = g
 		} else {
 			byWorkspace[id] = g
 		}
 	}
-	return bySection, byWorkspace, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	// The resources each grant gives, in the order of the connection's
+	// selection (by name).
+	res, err := st.db.Query(`SELECT g.connection_id, g.section_id IS NOT NULL, g.resource_id, g.access
+		FROM integration_grant_resources g JOIN integration_resources r ON r.connection_id = g.connection_id AND r.resource_id = g.resource_id
+		WHERE g.section_id = ? OR g.workspace_id = ? ORDER BY r.name COLLATE NOCASE, r.resource_id`, nullID(sectionID), sql.NullString{String: workspace, Valid: workspace != ""})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer res.Close()
+	for res.Next() {
+		var id int64
+		var forSection bool
+		var rg integration.ResourceGrant
+		if err := res.Scan(&id, &forSection, &rg.ID, &rg.Access); err != nil {
+			return nil, nil, err
+		}
+		m := byWorkspace
+		if forSection {
+			m = bySection
+		}
+		if g, ok := m[id]; ok && g.Enabled {
+			g.Resources = append(g.Resources, rg)
+			m[id] = g
+		}
+	}
+	return bySection, byWorkspace, res.Err()
 }
 
 // setGrant saves the grant of a connection for a section (workspace "")
@@ -615,12 +644,27 @@ func (st *store) setGrant(connection, sectionID int64, workspace string, g *inte
 		if _, err := tx.Exec(`DELETE FROM integration_grants WHERE connection_id = ? AND (section_id = ? OR workspace_id = ?)`, connection, section, ws); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`DELETE FROM integration_grant_resources WHERE connection_id = ? AND (section_id = ? OR workspace_id = ?)`, connection, section, ws); err != nil {
+			return err
+		}
 		if g == nil {
 			return nil
 		}
-		_, err := tx.Exec(`INSERT INTO integration_grants (connection_id, section_id, workspace_id, enabled, scopes, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
-			connection, section, ws, g.Enabled, scopesJSON(g.Scopes), formatTime(time.Now()))
-		return err
+		if _, err := tx.Exec(`INSERT INTO integration_grants (connection_id, section_id, workspace_id, enabled, scopes, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			connection, section, ws, g.Enabled, scopesJSON(g.Scopes), formatTime(time.Now())); err != nil {
+			return err
+		}
+		if !g.Enabled {
+			return nil
+		}
+		for _, r := range g.Resources {
+			// A resource unselected meanwhile is refused by the foreign key.
+			if _, err := tx.Exec(`INSERT INTO integration_grant_resources (connection_id, section_id, workspace_id, resource_id, access) VALUES (?, ?, ?, ?, ?)`,
+				connection, section, ws, r.ID, r.Access); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -646,19 +690,50 @@ func (st *store) resources(connection int64) ([]integration.Resource, error) {
 	return out, rows.Err()
 }
 
-// setResource selects a resource for a connection, or replaces what is
-// saved of one already selected.
-func (st *store) setResource(connection int64, r integration.Resource) error {
-	_, err := st.db.Exec(`INSERT INTO integration_resources (connection_id, resource_id, name, kind, url, access, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (connection_id, resource_id) DO UPDATE SET name = excluded.name, kind = excluded.kind, url = excluded.url, access = excluded.access`,
-		connection, r.ID, r.Name, r.Kind, r.URL, r.Access, formatTime(time.Now()))
+// capGrantsTx lowers to read-only what grants give of a resource that is
+// read-only for its connection from now on: no grant gives more than the
+// selection, and raising the selection again later does not bring writing
+// back to anyone by itself.
+func capGrantsTx(tx *sql.Tx, connection int64, id, access string) error {
+	if access == integration.AccessWrite {
+		return nil
+	}
+	_, err := tx.Exec(`UPDATE integration_grant_resources SET access = 'read' WHERE connection_id = ? AND resource_id = ?`, connection, id)
 	return err
+}
+
+// setResource selects a resource for a connection, or replaces what is
+// saved of one already selected. No grant gives it until the user says so.
+func (st *store) setResource(connection int64, r integration.Resource) error {
+	return st.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO integration_resources (connection_id, resource_id, name, kind, url, access, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (connection_id, resource_id) DO UPDATE SET name = excluded.name, kind = excluded.kind, url = excluded.url, access = excluded.access`,
+			connection, r.ID, r.Name, r.Kind, r.URL, r.Access, formatTime(time.Now())); err != nil {
+			return err
+		}
+		return capGrantsTx(tx, connection, r.ID, r.Access)
+	})
 }
 
 // setResourceAccess changes the access of a selected resource, or returns
 // errNoResource.
 func (st *store) setResourceAccess(connection int64, id, access string) error {
-	res, err := st.db.Exec(`UPDATE integration_resources SET access = ? WHERE connection_id = ? AND resource_id = ?`, access, connection, id)
+	return st.tx(func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE integration_resources SET access = ? WHERE connection_id = ? AND resource_id = ?`, access, connection, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return errNoResource
+		}
+		return capGrantsTx(tx, connection, id, access)
+	})
+}
+
+// deleteResource removes a resource from a connection's selection, and
+// with it from every grant that gave it, or returns errNoResource.
+func (st *store) deleteResource(connection int64, id string) error {
+	res, err := st.db.Exec(`DELETE FROM integration_resources WHERE connection_id = ? AND resource_id = ?`, connection, id)
 	if err != nil {
 		return err
 	}
@@ -668,15 +743,27 @@ func (st *store) setResourceAccess(connection int64, id, access string) error {
 	return nil
 }
 
-// deleteResource removes a resource from a connection's selection, or
-// returns errNoResource.
-func (st *store) deleteResource(connection int64, id string) error {
-	res, err := st.db.Exec(`DELETE FROM integration_resources WHERE connection_id = ? AND resource_id = ?`, connection, id)
+// connectionByLabel returns the provider's connection of the account with
+// the label, or errNoConnection.
+func (st *store) connectionByLabel(provider, label string) (integration.Connection, error) {
+	c, err := scanConnection(st.db.QueryRow(`SELECT id, provider, label, scopes, created_at FROM integration_connections
+		WHERE provider = ? AND label = ? COLLATE NOCASE ORDER BY id LIMIT 1`, provider, label))
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, errNoConnection
+	}
+	return c, err
+}
+
+// reconnect records that a connection's account was connected again: the
+// scopes its new credential has, and the identifier the credential is
+// stored under.
+func (st *store) reconnect(id int64, scopes []string, secretID string) error {
+	res, err := st.db.Exec(`UPDATE integration_connections SET scopes = ?, secret_id = ? WHERE id = ?`, scopesJSON(scopes), secretID, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return errNoResource
+		return errNoConnection
 	}
 	return nil
 }

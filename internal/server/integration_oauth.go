@@ -170,15 +170,9 @@ func (s *Server) finishOAuth(w http.ResponseWriter, r *http.Request) {
 	account, err := p.Exchange(ctx, flow.req, code)
 	conn, cerr := s.finishConnect(r.Context(), st, secrets, info, flow.req.Scopes, []string{code, flow.req.Verifier}, account, err)
 	if cerr != nil {
-		// The service gave a credential that Mosso does not keep: have the
-		// service forget it too, as far as it can.
-		if rev, ok := p.(integration.Revoker); ok && err == nil && account.Credential != "" {
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), providerTimeout)
-			if rerr := rev.Revoke(rctx, account.Credential); rerr != nil {
-				log.Printf("integration %s: revoke the credential of a sign-in that was not saved: %s", info.ID, redact(rerr.Error(), []string{account.Credential.Reveal()}))
-			}
-			cancel()
-		}
+		// A credential the service gave is dropped here, never stored. It
+		// is not revoked with the service: that could revoke the access of
+		// a connection the account already has.
 		log.Printf("integration %s: OAuth sign-in failed: %s", info.ID, cerr.msg)
 		back("integration_error", info.Name+": "+cerr.msg)
 		return

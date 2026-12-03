@@ -337,6 +337,10 @@ dialog h2 + h3 { margin-top: 0; }
 .resources .res-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resources.results { border-top: 1px dashed var(--border); padding-top: 4px; }
 .resources.results:empty { display: none; }
+.grant-resources { margin: 6px 0 4px 24px; }
+.grant-resources p { margin: 0 0 4px; }
+.grant-resource { display: flex; gap: 8px; align-items: center; padding: 2px 0; }
+.grant-resource .res-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resource-search { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
 .resource-search input { flex: 1; min-width: 0; }
 .grant { padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }

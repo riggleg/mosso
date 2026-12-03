@@ -234,6 +234,21 @@ func TestOAuthNeedsStorage(t *testing.T) {
 	}
 }
 
+// filesGrant is the body of a grant with the scopes (reading, and writing
+// too if write) and the files given: pairs of a file ID and its access.
+func filesGrant(t *testing.T, write bool, files ...string) string {
+	t.Helper()
+	scopes := []string{google.ScopeRead}
+	if write {
+		scopes = append(scopes, google.ScopeWrite)
+	}
+	res := []integration.ResourceGrant{}
+	for i := 0; i+1 < len(files); i += 2 {
+		res = append(res, integration.ResourceGrant{ID: files[i], Access: files[i+1]})
+	}
+	return mustJSON(t, map[string]any{"enabled": true, "scopes": scopes, "resources": res})
+}
+
 type testResources struct {
 	Resources []integration.Resource `json:"resources"`
 	Results   []integration.Resource `json:"results"`
@@ -320,9 +335,10 @@ func TestConnectionResources(t *testing.T) {
 	}
 	noTokens(t, g, "the resources API", mustStatus(t, h, http.MethodGet, base, "", http.StatusOK)+mustStatus(t, h, http.MethodGet, base+"/search", "", http.StatusOK))
 
-	// Authorize hands the provider the selection as it is now.
+	// Selecting a file gives it to nobody: a grant without files reaches
+	// none, and a grant gives only what it names, within the selection.
 	ws := createTestWorkspace(t, srv)
-	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(conn.ID), grantBody(t, google.ScopeRead), http.StatusOK)
+	wsGrant := "/workspaces/" + ws.Name + "/integrations/" + sid(conn.ID)
 	authz := func() *integration.Authorization {
 		t.Helper()
 		a, err := srv.Authorize(context.Background(), integration.Request{Workspace: ws.Name, Provider: "google", Scope: google.ScopeRead})
@@ -331,6 +347,28 @@ func TestConnectionResources(t *testing.T) {
 		}
 		return a
 	}
+	mustStatus(t, h, http.MethodPost, wsGrant, grantBody(t, google.ScopeRead, google.ScopeWrite), http.StatusOK)
+	if a := authz(); len(a.Resources) != 0 {
+		t.Fatalf("a grant that names no file gives %+v", a.Resources)
+	}
+	row := access(t, h, "/workspaces/"+ws.Name, conn.ID)
+	if len(row.Resources) != 2 || len(row.Access.Resources) != 0 || row.Workspace.Resources == nil {
+		t.Fatalf("row = %+v", row)
+	}
+	// Not more than the connection has: Budget is read-only there, and
+	// Salaries is not selected at all.
+	for _, bad := range []string{
+		filesGrant(t, true, "sheet-budget-0001", "write"),
+		filesGrant(t, true, "file-secret-00001", "read"),
+		filesGrant(t, true, "file-notes-000001", "admin"),
+		filesGrant(t, true, "file-notes-000001", "read", "file-notes-000001", "write"),
+	} {
+		mustStatus(t, h, http.MethodPost, wsGrant, bad, http.StatusBadRequest)
+	}
+	if a := authz(); len(a.Resources) != 0 {
+		t.Fatalf("refused grants gave %+v", a.Resources)
+	}
+	mustStatus(t, h, http.MethodPost, wsGrant, filesGrant(t, true, "sheet-budget-0001", "read", "file-notes-000001", "write"), http.StatusOK)
 	a := authz()
 	if len(a.Resources) != 2 {
 		t.Fatalf("authorized resources = %+v", a.Resources)
@@ -346,6 +384,12 @@ func TestConnectionResources(t *testing.T) {
 	if _, err := a.Resource("file-notes-000001", true); err != nil {
 		t.Fatal(err)
 	}
+	row = access(t, h, "/workspaces/"+ws.Name, conn.ID)
+	if len(row.Access.Resources) != 2 || row.Access.Resources[0] != (integration.ResourceGrant{ID: "sheet-budget-0001", Access: "read"}) || row.Access.Resources[1].Access != "write" {
+		t.Fatalf("access = %+v", row.Access)
+	}
+	// A provider without resources has none to give.
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(other.ID), mustJSON(t, map[string]any{"enabled": true, "scopes": []string{"issues:read"}, "resources": []integration.ResourceGrant{{ID: "sheet-budget-0001", Access: "read"}}}), http.StatusBadRequest)
 	// The tracker connection has none of them.
 	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(other.ID), grantBody(t, "issues:read"), http.StatusOK)
 	if ta, err := srv.Authorize(context.Background(), integration.Request{Workspace: ws.Name, Provider: "tracker", Scope: "issues:read"}); err != nil || len(ta.Resources) != 0 {
@@ -427,7 +471,7 @@ func TestAgentUsesGoogle(t *testing.T) {
 	}
 
 	// The section may read.
-	mustStatus(t, h, http.MethodPost, "/sections/"+sid(sec.ID)+"/integrations/"+sid(conn.ID), grantBody(t, google.ScopeRead), http.StatusOK)
+	mustStatus(t, h, http.MethodPost, "/sections/"+sid(sec.ID)+"/integrations/"+sid(conn.ID), filesGrant(t, false, "sheet-budget-0001", "read", "file-notes-000001", "read"), http.StatusOK)
 	answers := runTurn(t, srv, fakeV, ws.Name, list, read, write,
 		call(worker.ToolGoogleSheetsRead, `{"spreadsheet_id":"file-secret-00001","range":"A1:B2"}`),
 		call(worker.ToolGoogleReadFile, `{"file_id":"file-notes-000001"}`),
@@ -441,7 +485,7 @@ func TestAgentUsesGoogle(t *testing.T) {
 	if !strings.Contains(answers[2].failure(), `does not include the scope "files:write"`) {
 		t.Fatalf("write with a read grant: %q", answers[2].failure())
 	}
-	if !strings.Contains(answers[3].failure(), "not one of the resources the user selected") {
+	if !strings.Contains(answers[3].failure(), "that the user allowed this workspace") {
 		t.Fatalf("read of an unselected spreadsheet: %q", answers[3].failure())
 	}
 	if answers[4].result(t)["content"] != "remember the milk\n" {
@@ -459,16 +503,21 @@ func TestAgentUsesGoogle(t *testing.T) {
 
 	// The workspace may write: the read/write file changes, the read-only
 	// spreadsheet still does not.
-	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(conn.ID), grantBody(t, google.ScopeRead, google.ScopeWrite), http.StatusOK)
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(conn.ID), filesGrant(t, true, "sheet-budget-0001", "read", "file-notes-000001", "write"), http.StatusOK)
 	answers = runTurn(t, srv, fakeV, ws.Name, write, call(worker.ToolGoogleUpdateFile, `{"file_id":"file-notes-000001","content":"buy oat milk\n"}`))
-	if !strings.Contains(answers[0].failure(), "read-only for Mosso") {
+	if !strings.Contains(answers[0].failure(), "read-only for this workspace") {
 		t.Fatalf("write to a read-only spreadsheet: %q", answers[0].failure())
 	}
 	if answers[1].result(t)["bytes"] != float64(13) || g.File("file-notes-000001").Content != "buy oat milk\n" {
 		t.Fatalf("file update: %v", answers[1].result(t))
 	}
-	// The user marks the spreadsheet read/write: the next call writes.
+	// The user marks the spreadsheet read/write for the connection: that
+	// alone gives nobody more. Giving it to the workspace does.
 	mustStatus(t, h, http.MethodPatch, "/integrations/connections/"+sid(conn.ID)+"/resources/sheet-budget-0001", `{"access":"write"}`, http.StatusOK)
+	if a := runTurn(t, srv, fakeV, ws.Name, write)[0]; !strings.Contains(a.failure(), "read-only for this workspace") {
+		t.Fatalf("write after only the connection allowed it: %q", a.failure())
+	}
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(conn.ID), filesGrant(t, true, "sheet-budget-0001", "write", "file-notes-000001", "write"), http.StatusOK)
 	answers = runTurn(t, srv, fakeV, ws.Name, write)
 	if answers[0].result(t)["updated_cells"] != float64(4) || g.File("sheet-budget-0001").Cells[1][1] != "9" {
 		t.Fatalf("write: %v", answers[0].result(t))
@@ -484,19 +533,7 @@ func TestAgentUsesGoogle(t *testing.T) {
 	noTokens(t, g, "what was sent to the sandbox", sentToSandbox(fakeV))
 	noTokens(t, g, "the workspace's API response", do(t, h, http.MethodGet, "/workspaces/"+ws.Name, "").Body.String())
 
-	// Unselecting, switching off and revoking each stop the next call.
-	mustStatus(t, h, http.MethodDelete, "/integrations/connections/"+sid(conn.ID)+"/resources/sheet-budget-0001", "", http.StatusOK)
-	if a := runTurn(t, srv, fakeV, ws.Name, read)[0]; !strings.Contains(a.failure(), "not one of the resources the user selected") {
-		t.Fatalf("read after unselecting: %q", a.failure())
-	}
-	selectFile(t, h, conn, "sheet-budget-0001", integration.AccessRead)
-	runTurn(t, srv, fakeV, ws.Name, read)[0].result(t)
-	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(conn.ID), `{"enabled":false}`, http.StatusOK)
-	if a := runTurn(t, srv, fakeV, ws.Name, read)[0]; !strings.Contains(a.failure(), "not enabled for this workspace") {
-		t.Fatalf("read after switching off: %q", a.failure())
-	}
-	mustStatus(t, h, http.MethodDelete, "/workspaces/"+ws.Name+"/integrations/"+sid(conn.ID), "", http.StatusOK)
-	runTurn(t, srv, fakeV, ws.Name, read)[0].result(t)
+	// Revoking the connection stops the next call, before Google is asked.
 	mustStatus(t, h, http.MethodDelete, "/integrations/connections/"+sid(conn.ID), "", http.StatusOK)
 	g.Requests()
 	if a := runTurn(t, srv, fakeV, ws.Name, read)[0]; !strings.Contains(a.failure(), "no google account is connected") {
@@ -536,29 +573,357 @@ func TestResourcesMigration(t *testing.T) {
 	mustStatus(t, srv.Handler(), http.MethodPost, "/integrations/connections/1/resources", `{"ref":"sheet-budget-0001"}`, http.StatusConflict)
 }
 
-// TestOAuthCredentialNotKeptIsRevoked: if Google gives a token and Mosso
-// then cannot store it, nothing is connected and Google is told to forget
-// the token.
-func TestOAuthCredentialNotKeptIsRevoked(t *testing.T) {
+// googleWorkspaces is a server with the fake Google account connected once
+// and three of its files selected: Budget and notes.txt read/write, Roadmap
+// read-only. Salaries is in the account and not selected.
+func googleWorkspaces(t *testing.T) (*Server, *fakeVercel, *googletest.Fake, integration.Connection) {
+	t.Helper()
 	g := googletest.New(t)
-	secrets := &failingSecrets{SecretStore: integration.NewMemoryStore(), failSet: true}
-	srv := New(nil)
-	srv.secrets = secrets
-	withGoogle(t, g)(srv)
-	if err := srv.Restore(context.Background(), filepath.Join(t.TempDir(), "mosso.db"), ""); err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown(context.Background())
+	fakeV, api := newFakeVercel(t)
+	srv := newServerOver(t, fakeV, api, t.TempDir(), withGoogle(t, g))
+	withToken(srv, testClaudeToken, nil)
+	withGitHub(t, srv, &fakeGitHubAPI{})
+	fakeV.stdoutFor = fakeRepoSandbox()
 	h := srv.Handler()
-	q := startGoogle(t, h, g, google.ScopeRead)
+	conn := connectGoogle(t, h, g, google.ScopeRead, google.ScopeWrite)
+	selectFile(t, h, conn, "sheet-budget-0001", integration.AccessWrite)
+	selectFile(t, h, conn, "file-notes-000001", integration.AccessWrite)
+	selectFile(t, h, conn, "doc-roadmap-00001", integration.AccessRead)
+	g.Requests()
+	return srv, fakeV, g, conn
+}
+
+// listed returns what google_drive_list_files answered: each file's
+// access, by ID.
+func listed(t *testing.T, a toolAnswer) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, f := range a.result(t)["files"].([]any) {
+		m := f.(map[string]any)
+		var can []string
+		for _, c := range m["access"].([]any) {
+			can = append(can, c.(string))
+		}
+		out[m["id"].(string)] = strings.Join(can, "+")
+	}
+	return out
+}
+
+// Calls the tests below make.
+var (
+	listFiles   = call(worker.ToolGoogleListFiles, `{}`)
+	readBudget  = call(worker.ToolGoogleSheetsRead, `{"spreadsheet_id":"sheet-budget-0001","range":"Sheet1!A1:B2"}`)
+	writeBudget = call(worker.ToolGoogleSheetsUpdate, `{"spreadsheet_id":"sheet-budget-0001","range":"Sheet1!A1","values":[["Item","Cost"],["Rent","9"]]}`)
+	appendToIt  = call(worker.ToolGoogleSheetsAppend, `{"spreadsheet_id":"sheet-budget-0001","range":"Sheet1","values":[["More","1"]]}`)
+	readNotes   = call(worker.ToolGoogleReadFile, `{"file_id":"file-notes-000001"}`)
+	writeNotes  = call(worker.ToolGoogleUpdateFile, `{"file_id":"file-notes-000001","content":"changed\n"}`)
+	readRoadmap = call(worker.ToolGoogleReadFile, `{"file_id":"doc-roadmap-00001"}`)
+)
+
+// wantAnswers checks a turn's answers: "" for success, else part of the
+// refusal.
+func wantAnswers(t *testing.T, answers []toolAnswer, want ...string) {
+	t.Helper()
+	for i, a := range answers {
+		switch {
+		case want[i] == "" && a.failure() != "":
+			t.Fatalf("call %d (%s) failed: %s", i, a.name, a.failure())
+		case want[i] != "" && !strings.Contains(a.failure(), want[i]):
+			t.Fatalf("call %d (%s): %q; want a refusal about %q", i, a.name, a.failure(), want[i])
+		}
+	}
+}
+
+const (
+	notGiven   = "that the user allowed this workspace"
+	readOnly   = "read-only for this workspace"
+	noWriting  = `does not include the scope "files:write"`
+	notEnabled = "not enabled for this workspace"
+)
+
+// TestFilesAreIsolatedBetweenWorkspaces: one Google account, connected
+// once, gives different sections and workspaces different files with
+// different access. A workspace reaches the files of its own grant and
+// nothing of another's, whatever ID it asks for.
+func TestFilesAreIsolatedBetweenWorkspaces(t *testing.T) {
+	srv, fakeV, g, conn := googleWorkspaces(t)
+	h := srv.Handler()
+	finance := createSection(t, h, map[string]string{"name": "Finance", "repo": "octo/widgets"})
+	product := createSection(t, h, map[string]string{"name": "Product", "repo": "octo/widgets"})
+	// Finance: the budget, to change. Product: the roadmap and the notes,
+	// to read. Neither is given the other's files.
+	mustStatus(t, h, http.MethodPost, "/sections/"+sid(finance.ID)+"/integrations/"+sid(conn.ID), filesGrant(t, true, "sheet-budget-0001", "write"), http.StatusOK)
+	mustStatus(t, h, http.MethodPost, "/sections/"+sid(product.ID)+"/integrations/"+sid(conn.ID), filesGrant(t, true, "doc-roadmap-00001", "read", "file-notes-000001", "read"), http.StatusOK)
+	fin := createSectionWorkspace(t, h, `{"section_id":`+sid(finance.ID)+`}`)
+	prod := createSectionWorkspace(t, h, `{"section_id":`+sid(product.ID)+`}`)
+	prod2 := createSectionWorkspace(t, h, `{"section_id":`+sid(product.ID)+`}`)
+	loose := createTestWorkspace(t, srv)
+
+	if n := len(getIntegrations(t, h).Connections); n != 1 {
+		t.Fatalf("%d connections: the account is connected once", n)
+	}
+	calls := []worker.CallRequest{listFiles, readBudget, writeBudget, readNotes, writeNotes, readRoadmap}
+
+	answers := runTurn(t, srv, fakeV, fin.Name, calls...)
+	wantAnswers(t, answers, "", "", "", notGiven, notGiven, notGiven)
+	if got := listed(t, answers[0]); len(got) != 1 || got["sheet-budget-0001"] != "read+write" {
+		t.Fatalf("Finance lists %v", got)
+	}
+	answers = runTurn(t, srv, fakeV, prod.Name, calls...)
+	wantAnswers(t, answers, "", notGiven, notGiven, "", readOnly, "")
+	if got := listed(t, answers[0]); len(got) != 2 || got["file-notes-000001"] != "read" || got["doc-roadmap-00001"] != "read" {
+		t.Fatalf("Product lists %v", got)
+	}
+	// In no section, with no grant: nothing.
+	wantAnswers(t, runTurn(t, srv, fakeV, loose.Name, calls...), notEnabled, notEnabled, notEnabled, notEnabled, notEnabled, notEnabled)
+
+	// A workspace's own grant replaces its section's: this one gets the
+	// notes to change and loses the roadmap, and its sibling is unchanged.
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+prod2.Name+"/integrations/"+sid(conn.ID), filesGrant(t, true, "file-notes-000001", "write"), http.StatusOK)
+	answers = runTurn(t, srv, fakeV, prod2.Name, calls...)
+	wantAnswers(t, answers, "", notGiven, notGiven, "", "", notGiven)
+	if got := listed(t, answers[0]); len(got) != 1 || got["file-notes-000001"] != "read+write" {
+		t.Fatalf("the workspace with its own grant lists %v", got)
+	}
+	wantAnswers(t, runTurn(t, srv, fakeV, prod.Name, readRoadmap, writeNotes), "", readOnly)
+	// A grant for reading only does not write a file given read/write.
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+loose.Name+"/integrations/"+sid(conn.ID), filesGrant(t, false, "file-notes-000001", "write"), http.StatusOK)
+	answers = runTurn(t, srv, fakeV, loose.Name, listFiles, readNotes, writeNotes, readBudget)
+	wantAnswers(t, answers, "", "", noWriting, notGiven)
+	if got := listed(t, answers[0]); got["file-notes-000001"] != "read" {
+		t.Fatalf("a read-only grant lists %v", got)
+	}
+
+	// A workspace that moves to another section gets that section's files
+	// and loses its old section's.
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+prod.Name+"/section", `{"section_id":`+sid(finance.ID)+`}`, http.StatusOK)
+	wantAnswers(t, runTurn(t, srv, fakeV, prod.Name, readBudget, readRoadmap, readNotes), "", notGiven, notGiven)
+
+	// Nobody was given Salaries, selected or not, and it never changed.
+	selectFile(t, h, conn, "file-secret-00001", integration.AccessWrite)
+	secret := []worker.CallRequest{
+		call(worker.ToolGoogleSheetsRead, `{"spreadsheet_id":"file-secret-00001","range":"A1:B2"}`),
+		call(worker.ToolGoogleSheetsUpdate, `{"spreadsheet_id":"file-secret-00001","range":"A1","values":[["x"]]}`),
+		call(worker.ToolGoogleReadFile, `{"file_id":"file-secret-00001"}`),
+	}
+	g.Requests()
+	for _, name := range []string{fin.Name, prod.Name, prod2.Name, loose.Name} {
+		// Refused for one reason or another (a workspace that may only
+		// read is told so first), never done.
+		wantAnswers(t, runTurn(t, srv, fakeV, name, secret...), "Nothing was done", "Nothing was done", "Nothing was done")
+	}
+	if reqs := strings.Join(g.Requests(), "\n"); strings.Contains(reqs, "file-secret-00001") {
+		t.Fatalf("Google was asked about a file no workspace was given:\n%s", reqs)
+	}
+	if g.File("file-secret-00001").Cells[0][1] != "1000000" {
+		t.Fatal("a spreadsheet no workspace was given changed")
+	}
+	noTokens(t, g, "what was sent to the sandboxes", sentToSandbox(fakeV))
+}
+
+// TestRevokingFilePermissions: every way of taking a file, or writing to
+// it, away from a workspace stops its next call, and none of them comes
+// back by itself when something else is switched on again.
+func TestRevokingFilePermissions(t *testing.T) {
+	srv, fakeV, g, conn := googleWorkspaces(t)
+	h := srv.Handler()
+	sec := createSection(t, h, map[string]string{"name": "Finance", "repo": "octo/widgets"})
+	secGrant := "/sections/" + sid(sec.ID) + "/integrations/" + sid(conn.ID)
+	ws := createSectionWorkspace(t, h, `{"section_id":`+sid(sec.ID)+`}`)
+	wsGrant := "/workspaces/" + ws.Name + "/integrations/" + sid(conn.ID)
+	files := "/integrations/connections/" + sid(conn.ID) + "/resources/"
+	turn := func(want ...string) {
+		t.Helper()
+		wantAnswers(t, runTurn(t, srv, fakeV, ws.Name, readBudget, writeBudget, appendToIt, readNotes), want...)
+	}
+	both := filesGrant(t, true, "sheet-budget-0001", "write", "file-notes-000001", "write")
+	mustStatus(t, h, http.MethodPost, secGrant, both, http.StatusOK)
+	turn("", "", "", "")
+
+	// The section's grant lowers a file to read-only, then drops it.
+	mustStatus(t, h, http.MethodPost, secGrant, filesGrant(t, true, "sheet-budget-0001", "read", "file-notes-000001", "write"), http.StatusOK)
+	turn("", readOnly, readOnly, "")
+	mustStatus(t, h, http.MethodPost, secGrant, filesGrant(t, true, "file-notes-000001", "write"), http.StatusOK)
+	turn(notGiven, notGiven, notGiven, "")
+	// The section stops writing altogether, then is switched off.
+	mustStatus(t, h, http.MethodPost, secGrant, filesGrant(t, false, "sheet-budget-0001", "write", "file-notes-000001", "write"), http.StatusOK)
+	turn("", noWriting, noWriting, "")
+	mustStatus(t, h, http.MethodPost, secGrant, `{"enabled":false}`, http.StatusOK)
+	turn(notEnabled, notEnabled, notEnabled, notEnabled)
+	// Switching it on again without naming files gives none of them back.
+	mustStatus(t, h, http.MethodPost, secGrant, grantBody(t, google.ScopeRead, google.ScopeWrite), http.StatusOK)
+	turn(notGiven, notGiven, notGiven, notGiven)
+	mustStatus(t, h, http.MethodPost, secGrant, both, http.StatusOK)
+	turn("", "", "", "")
+
+	// The workspace's own grant narrows, switches off, and is removed.
+	mustStatus(t, h, http.MethodPost, wsGrant, filesGrant(t, true, "sheet-budget-0001", "read"), http.StatusOK)
+	turn("", readOnly, readOnly, notGiven)
+	mustStatus(t, h, http.MethodPost, wsGrant, `{"enabled":false}`, http.StatusOK)
+	turn(notEnabled, notEnabled, notEnabled, notEnabled)
+	mustStatus(t, h, http.MethodDelete, wsGrant, "", http.StatusOK)
+	turn("", "", "", "")
+
+	// The connection's file becomes read-only: every grant of it is capped,
+	// and stays capped when the file is made read/write again.
+	mustStatus(t, h, http.MethodPatch, files+"sheet-budget-0001", `{"access":"read"}`, http.StatusOK)
+	turn("", readOnly, readOnly, "")
+	mustStatus(t, h, http.MethodPatch, files+"sheet-budget-0001", `{"access":"write"}`, http.StatusOK)
+	turn("", readOnly, readOnly, "")
+	if got := access(t, h, "/sections/"+sid(sec.ID), conn.ID).Section.Resources; len(got) != 2 || got[0] != (integration.ResourceGrant{ID: "sheet-budget-0001", Access: "read"}) {
+		t.Fatalf("the section's grant after the file was read-only for a while = %+v", got)
+	}
+	// Selecting it again with less does the same.
+	mustStatus(t, h, http.MethodPost, secGrant, both, http.StatusOK)
+	selectFile(t, h, conn, "sheet-budget-0001", integration.AccessRead)
+	selectFile(t, h, conn, "sheet-budget-0001", integration.AccessWrite)
+	turn("", readOnly, readOnly, "")
+
+	// The file is unselected from the connection: no grant has it, and
+	// selecting it again gives it to nobody.
+	mustStatus(t, h, http.MethodPost, secGrant, both, http.StatusOK)
+	mustStatus(t, h, http.MethodDelete, files+"sheet-budget-0001", "", http.StatusOK)
+	turn(notGiven, notGiven, notGiven, "")
+	selectFile(t, h, conn, "sheet-budget-0001", integration.AccessWrite)
+	turn(notGiven, notGiven, notGiven, "")
+	if got := access(t, h, "/sections/"+sid(sec.ID), conn.ID).Section.Resources; len(got) != 1 || got[0].ID != "file-notes-000001" {
+		t.Fatalf("the section's grant after the file was unselected = %+v", got)
+	}
+	mustStatus(t, h, http.MethodPost, secGrant, both, http.StatusOK)
+	turn("", "", "", "")
+
+	// Leaving the section.
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/section", `{"section_id":0}`, http.StatusOK)
+	turn(notEnabled, notEnabled, notEnabled, notEnabled)
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/section", `{"section_id":`+sid(sec.ID)+`}`, http.StatusOK)
+	turn("", "", "", "")
+
+	// Permissions survive a restart as they are, the lowered ones too.
+	mustStatus(t, h, http.MethodPost, secGrant, filesGrant(t, true, "sheet-budget-0001", "read"), http.StatusOK)
+	var n int
+	if err := srv.store.db.QueryRow(`SELECT COUNT(*) FROM integration_grant_resources`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("%d granted resources saved (%v), want 1", n, err)
+	}
+	turn("", readOnly, readOnly, notGiven)
+
+	// Revoking the connection: nothing is asked of Google any more, and
+	// nothing of its grants is left.
+	mustStatus(t, h, http.MethodDelete, "/integrations/connections/"+sid(conn.ID), "", http.StatusOK)
+	g.Requests()
+	const gone = "no google account is connected"
+	turn(gone, gone, gone, gone)
+	if reqs := g.Requests(); len(reqs) != 0 {
+		t.Fatalf("Google was asked after the connection was revoked: %v", reqs)
+	}
+	if err := srv.store.db.QueryRow(`SELECT (SELECT COUNT(*) FROM integration_grant_resources) + (SELECT COUNT(*) FROM integration_resources) + (SELECT COUNT(*) FROM integration_grants)`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows of a revoked connection are left (%v)", n, err)
+	}
+	// Connecting the account again starts from nothing: no files, no grants.
+	conn2 := connectGoogle(t, h, g, google.ScopeRead, google.ScopeWrite)
+	if conn2.ID == conn.ID {
+		t.Fatal("a revoked connection's ID was reused")
+	}
+	turn(notEnabled, notEnabled, notEnabled, notEnabled)
+}
+
+// TestSigningInAgainRenewsTheConnection: a Google account has one
+// connection. Signing in to it again gives that connection a new token and
+// keeps its files and grants, so nobody connects an account twice, and no
+// second token exists whose revocation could end the first one's access.
+func TestSigningInAgainRenewsTheConnection(t *testing.T) {
+	srv, fakeV, g, conn := googleWorkspaces(t)
+	h := srv.Handler()
+	ws := createTestWorkspace(t, srv)
+	mustStatus(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(conn.ID), filesGrant(t, true, "sheet-budget-0001", "write"), http.StatusOK)
+	wantAnswers(t, runTurn(t, srv, fakeV, ws.Name, readBudget, writeBudget), "", "")
+	oldSecret := secretOf(t, srv, conn.ID)
+	oldCred, _ := srv.secrets.Get(context.Background(), oldSecret)
+
+	again := connectGoogle(t, h, g, google.ScopeRead, google.ScopeWrite)
+	conns := getIntegrations(t, h).Connections
+	if len(conns) != 1 || again.ID != conn.ID {
+		t.Fatalf("after signing in again: %+v; want the one connection %d", conns, conn.ID)
+	}
+	newSecret := secretOf(t, srv, conn.ID)
+	newCred, err := srv.secrets.Get(context.Background(), newSecret)
+	if err != nil || newSecret == oldSecret || newCred.Reveal() == oldCred.Reveal() {
+		t.Fatalf("the connection kept its old credential (%v)", err)
+	}
+	if _, err := srv.secrets.Get(context.Background(), oldSecret); !errors.Is(err, integration.ErrNoSecret) {
+		t.Fatalf("the old credential is still stored: %v", err)
+	}
+	// Its files and grants are as they were, and it works with the new
+	// token even once Google has dropped the old ones.
+	if list := resourcesOf(t, mustStatus(t, h, http.MethodGet, "/integrations/connections/"+sid(conn.ID)+"/resources", "", http.StatusOK)); len(list) != 3 {
+		t.Fatalf("resources after signing in again = %+v", list)
+	}
+	wantAnswers(t, runTurn(t, srv, fakeV, ws.Name, readBudget, writeBudget, readNotes), "", "", notGiven)
+
+	// Signing in for reading only lowers the connection, and with it
+	// everyone's access, without touching the grants.
+	if ro := connectGoogle(t, h, g, google.ScopeRead); ro.ID != conn.ID || strings.Join(ro.Scopes, ",") != google.ScopeRead {
+		t.Fatalf("after signing in for reading only: %+v", ro)
+	}
+	wantAnswers(t, runTurn(t, srv, fakeV, ws.Name, readBudget, writeBudget), "", noWriting)
+	connectGoogle(t, h, g, google.ScopeRead, google.ScopeWrite)
+	wantAnswers(t, runTurn(t, srv, fakeV, ws.Name, readBudget, writeBudget), "", "")
+
+	// A sign-in whose token cannot be stored changes nothing, and revokes
+	// nothing with Google: the connection goes on working.
+	srv.mu.Lock()
+	real := srv.secrets
+	srv.secrets = &failingSecrets{SecretStore: real, failSet: true}
+	srv.mu.Unlock()
+	valid := len(g.Tokens())
+	q := startGoogle(t, h, g, google.ScopeRead, google.ScopeWrite)
 	back := callback(t, h, url.Values{"state": {q.Get("state")}, "code": {googletest.Code}})
 	if !strings.Contains(back.Get("integration_error"), "could not be stored") || strings.Contains(back.Get("integration_error"), "refresh-token") {
 		t.Fatalf("after a failed save: %v", back)
 	}
-	if n := len(getIntegrations(t, h).Connections); n != 0 {
-		t.Fatalf("%d connections after a failed save", n)
+	if n := len(g.Tokens()); n < valid {
+		t.Fatalf("a failed sign-in revoked tokens with Google (%d valid before, %d after)", valid, n)
 	}
-	if n := len(g.Tokens()); n != 0 {
-		t.Fatalf("%d of Google's tokens are still valid, though Mosso kept none", n)
+	srv.mu.Lock()
+	srv.secrets = real
+	srv.mu.Unlock()
+	if n := len(getIntegrations(t, h).Connections); n != 1 {
+		t.Fatalf("%d connections after a failed sign-in", n)
+	}
+	wantAnswers(t, runTurn(t, srv, fakeV, ws.Name, readBudget, writeBudget), "", "")
+	noTokens(t, g, "what was sent to the sandbox", sentToSandbox(fakeV))
+}
+
+// TestGrantResourcesMigration: grants from before files could be chosen
+// per grant give no file: the default is no access.
+func TestGrantResourcesMigration(t *testing.T) {
+	released := migrations
+	defer func() { migrations = released }()
+	path := filepath.Join(t.TempDir(), "mosso.db")
+	migrations = released[:7]
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO sections (id, name, created_at, updated_at) VALUES (7, 'Finance', '2026-05-01T12:00:00.000000Z', '2026-05-01T12:00:00.000000Z');
+		INSERT INTO integration_connections (id, provider, label, scopes, created_at, secret_id) VALUES (1, 'google', 'ada@example.com', '["files:read","files:write"]', '2026-05-01T12:00:00.000000Z', '');
+		INSERT INTO integration_resources (connection_id, resource_id, name, access, added_at) VALUES (1, 'sheet-budget-0001', 'Budget', 'write', '2026-05-01T12:00:00.000000Z');
+		INSERT INTO integration_grants (connection_id, section_id, enabled, scopes, updated_at) VALUES (1, 7, 1, '["files:read","files:write"]', '2026-05-01T12:00:00.000000Z')`); err != nil {
+		t.Fatal(err)
+	}
+	st.close()
+	migrations = released
+	srv := New(nil)
+	withGoogle(t, googletest.New(t))(srv)
+	if err := srv.Restore(context.Background(), path, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+	row := access(t, srv.Handler(), "/sections/7", 1)
+	if !row.Access.Enabled || len(row.Access.Resources) != 0 || len(row.Section.Resources) != 0 || len(row.Resources) != 1 {
+		t.Fatalf("a grant from before = %+v; it must give no file", row)
+	}
+	mustStatus(t, srv.Handler(), http.MethodPost, "/sections/7/integrations/1", filesGrant(t, true, "sheet-budget-0001", "write"), http.StatusOK)
+	if row = access(t, srv.Handler(), "/sections/7", 1); len(row.Access.Resources) != 1 {
+		t.Fatalf("after giving the file: %+v", row.Access)
 	}
 }

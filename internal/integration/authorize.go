@@ -16,6 +16,19 @@ type Grant struct {
 	// Scopes are the connection's scopes the grant gives; empty when not
 	// enabled.
 	Scopes []string `json:"scopes"`
+	// Resources are the resources of the connection the grant gives, and
+	// how, for a provider that limits connections to selected resources.
+	// They are chosen from the connection's selection and never give more
+	// than it does. Empty gives none: a grant reaches no resource until
+	// some are named.
+	Resources []ResourceGrant `json:"resources"`
+}
+
+// ResourceGrant gives one resource of a connection, for reading
+// (AccessRead) or for reading and writing (AccessWrite).
+type ResourceGrant struct {
+	ID     string `json:"id"`
+	Access string `json:"access"`
 }
 
 // Where an Access comes from.
@@ -33,6 +46,10 @@ type Access struct {
 	// Source is the grant that decided: SourceWorkspace, SourceSection,
 	// or SourceNone when there is neither (no access).
 	Source string `json:"source"`
+	// Resources are the resources the deciding grant gives, as it names
+	// them. What they amount to depends on the connection's selection:
+	// see Effective.
+	Resources []ResourceGrant `json:"resources"`
 }
 
 // Resolve works out a workspace's access to a connection from the
@@ -40,23 +57,85 @@ type Access struct {
 // workspace's own grant; either grant may be nil for none.
 //
 // The workspace's grant, if there is one, decides alone: it can enable,
-// disable or change the scopes of what the section gives. Otherwise the
-// section's grant decides. Without any grant there is no access. Scopes
-// the connection does not (or no longer) have are never given.
+// disable or change the scopes and the resources of what the section
+// gives. Otherwise the section's grant decides. Without any grant there is
+// no access. Scopes the connection does not (or no longer) have are never
+// given.
 func Resolve(connectionScopes []string, section, workspace *Grant) Access {
 	g, source := workspace, SourceWorkspace
 	if g == nil {
 		g, source = section, SourceSection
 	}
 	if g == nil {
-		return Access{Scopes: []string{}, Source: SourceNone}
+		return Access{Scopes: []string{}, Resources: []ResourceGrant{}, Source: SourceNone}
 	}
-	a := Access{Scopes: []string{}, Source: source}
+	a := Access{Scopes: []string{}, Resources: []ResourceGrant{}, Source: source}
 	if g.Enabled {
 		a.Scopes = intersect(connectionScopes, g.Scopes)
 		a.Enabled = len(a.Scopes) > 0
 	}
+	if a.Enabled {
+		a.Resources = append(a.Resources, g.Resources...)
+	}
 	return a
+}
+
+// Effective returns the resources a grant really gives: those it names
+// that are (still) in the connection's selection, each with the lesser of
+// the access the grant gives and the access the selection allows. A
+// resource the grant does not name is not given, whatever the selection
+// says; neither is one that is no longer selected, whatever the grant
+// says. The result is in the selection's order.
+func Effective(selection []Resource, granted []ResourceGrant) []Resource {
+	out := []Resource{}
+	for _, r := range selection {
+		for _, g := range granted {
+			if g.ID != r.ID {
+				continue
+			}
+			switch {
+			case g.Access == AccessWrite && r.Access == AccessWrite:
+				r.Access = AccessWrite
+			case (g.Access == AccessRead || g.Access == AccessWrite) && (r.Access == AccessRead || r.Access == AccessWrite):
+				r.Access = AccessRead
+			default:
+				continue
+			}
+			out = append(out, r)
+			break
+		}
+	}
+	return out
+}
+
+// NormalizeResources checks the resources a grant is to give against the
+// connection's selection and returns them in the selection's order: each
+// must be selected, named once, and given no more access than the
+// selection allows.
+func NormalizeResources(want []ResourceGrant, selection []Resource) ([]ResourceGrant, error) {
+	seen := map[string]string{}
+	for _, g := range want {
+		if _, dup := seen[g.ID]; dup {
+			return nil, fmt.Errorf("the resource %q is named twice", g.ID)
+		}
+		i := slices.IndexFunc(selection, func(r Resource) bool { return r.ID == g.ID })
+		switch {
+		case i < 0:
+			return nil, fmt.Errorf("%q is not one of the resources selected for the connection", g.ID)
+		case g.Access != AccessRead && g.Access != AccessWrite:
+			return nil, fmt.Errorf("%q: access must be %q or %q", g.ID, AccessRead, AccessWrite)
+		case g.Access == AccessWrite && selection[i].Access != AccessWrite:
+			return nil, fmt.Errorf("%q is read-only for the connection, so it cannot be given for writing", selection[i].Name)
+		}
+		seen[g.ID] = g.Access
+	}
+	out := []ResourceGrant{}
+	for _, r := range selection {
+		if a, ok := seen[r.ID]; ok {
+			out = append(out, ResourceGrant{ID: r.ID, Access: a})
+		}
+	}
+	return out, nil
 }
 
 // Request asks for a connection's credential, for one use.
@@ -87,14 +166,16 @@ type Authorization struct {
 	// hand and drop it: do not keep it, log it or send it to a sandbox.
 	// A later Authorize fails once access is switched off or revoked.
 	Credential Credential
-	// Resources are the resources the user selected for the connection,
-	// if its provider limits connections to those (Info.Resources). Check
-	// every resource an action touches with Resource.
+	// Resources are the resources this workspace may use, if the
+	// connection's provider limits connections to selected resources
+	// (Info.Resources): the ones the deciding grant gives, of the
+	// connection's selection, with the access both allow (see Effective).
+	// Check every resource an action touches with Resource.
 	Resources []Resource
 }
 
-// Resource returns the selected resource with the ID, if the user allowed
-// it for the kind of use: reading, or (write) changing. Otherwise it
+// Resource returns the resource with the ID, if the user allowed this
+// workspace to use it for the kind of use: reading, or (write) changing. Otherwise it
 // returns an error wrapping ErrDenied that is safe to show the agent.
 // id is untrusted input; it is only ever compared.
 func (a *Authorization) Resource(id string, write bool) (Resource, error) {
@@ -103,14 +184,14 @@ func (a *Authorization) Resource(id string, write bool) (Resource, error) {
 			continue
 		}
 		if write && r.Access != AccessWrite {
-			return Resource{}, fmt.Errorf("%w: %q is read-only for Mosso: the user selected it without write access", ErrDenied, r.Name)
+			return Resource{}, fmt.Errorf("%w: %q is read-only for this workspace: the user did not allow it to be changed here", ErrDenied, r.Name)
 		}
 		if r.Access != AccessRead && r.Access != AccessWrite {
 			return Resource{}, fmt.Errorf("%w: %q has no usable access level", ErrDenied, r.Name)
 		}
 		return r, nil
 	}
-	return Resource{}, fmt.Errorf("%w: %q is not one of the resources the user selected for the %s connection %q in Mosso's Settings", ErrDenied, id, a.Connection.Provider, a.Connection.Label)
+	return Resource{}, fmt.Errorf("%w: %q is not one of the resources of the %s connection %q that the user allowed this workspace (or its section) to use", ErrDenied, id, a.Connection.Provider, a.Connection.Label)
 }
 
 // Authorizer is the one way a provider's code gets a credential. Every

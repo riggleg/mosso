@@ -125,8 +125,8 @@ func (s *Server) authorize(ctx context.Context, req integration.Request) (*integ
 	secretID, err := st.connectionSecret(chosen.Connection.ID)
 	var resources []integration.Resource
 	if err == nil {
-		// Read every time, like the grants: unselecting a file applies to
-		// the next call.
+		// Read every time, like the grants: unselecting a file, or taking
+		// it away from a section or workspace, applies to the next call.
 		resources, err = st.resources(chosen.Connection.ID)
 	}
 	s.mu.Unlock()
@@ -147,7 +147,9 @@ func (s *Server) authorize(ctx context.Context, req integration.Request) (*integ
 	case err != nil:
 		return nil, fmt.Errorf("read the %s credential: %w", req.Provider, err)
 	}
-	return &integration.Authorization{Connection: chosen.Connection, Scopes: chosen.Access.Scopes, Credential: cred, Resources: resources}, nil
+	// Of the connection's selection, what this workspace's grant gives.
+	return &integration.Authorization{Connection: chosen.Connection, Scopes: chosen.Access.Scopes, Credential: cred,
+		Resources: integration.Effective(resources, chosen.Access.Resources)}, nil
 }
 
 // candidatesLocked returns a provider's connections ("" for every
@@ -173,8 +175,12 @@ type integrationAccess struct {
 	// section's; null if it has none. Absent for a section.
 	Workspace *integration.Grant `json:"workspace"`
 	// Access is the result: what the workspace (or a workspace of the
-	// section without a grant of its own) may do.
+	// section without a grant of its own) may do. Its resources are the
+	// ones it really reaches, with the access it really has.
 	Access integration.Access `json:"access"`
+	// Resources are the resources selected for the connection: what a
+	// grant can choose from.
+	Resources []integration.Resource `json:"resources"`
 }
 
 func accessRowsLocked(st *store, provider string, sectionID int64, workspace string) ([]integrationAccess, error) {
@@ -196,6 +202,14 @@ func accessRowsLocked(st *store, provider string, sectionID int64, workspace str
 			row.Workspace = &g
 		}
 		row.Access = integration.Resolve(c.Scopes, row.Section, row.Workspace)
+		if row.Resources, err = st.resources(c.ID); err != nil {
+			return nil, err
+		}
+		reach := []integration.ResourceGrant{}
+		for _, r := range integration.Effective(row.Resources, row.Access.Resources) {
+			reach = append(reach, integration.ResourceGrant{ID: r.ID, Access: r.Access})
+		}
+		row.Access.Resources = reach
 		out[i] = row
 	}
 	return out, nil
@@ -363,7 +377,14 @@ func (s *Server) finishConnect(ctx context.Context, st *store, secretStore integ
 		}
 	}
 
-	conn, err := s.saveConnection(ctx, st, secretStore, integration.Connection{Provider: info.ID, Label: label, Scopes: scopes}, account.Credential)
+	var conn integration.Connection
+	if info.OneConnectionPerAccount {
+		// The account's connection, if it has one, gets the new credential
+		// instead of a second connection being made.
+		conn, err = s.reconnectAccount(ctx, st, secretStore, integration.Connection{Provider: info.ID, Label: label, Scopes: scopes}, account.Credential)
+	} else {
+		conn, err = s.saveConnection(ctx, st, secretStore, integration.Connection{Provider: info.ID, Label: label, Scopes: scopes}, account.Credential)
+	}
 	var stored *credentialError
 	if errors.As(err, &stored) {
 		log.Printf("integration %s: store the credential: %v", info.ID, redact(err.Error(), secrets))
@@ -419,6 +440,57 @@ func (s *Server) saveConnection(ctx context.Context, st *store, secrets integrat
 		return conn, &credentialError{err}
 	}
 	return conn, nil
+}
+
+// reconnectAccount saves a connection of a provider whose accounts have one
+// connection each. If the account is connected already, that connection
+// gets the new credential and the scopes it has, and keeps its ID, its
+// selected resources and its grants: there are never two credentials of
+// one account, of which revoking one could invalidate the other. The
+// credential is stored under a new identifier before the connection points
+// to it, and the old one is deleted last, so a failure leaves the
+// connection as it was. Otherwise it is saveConnection.
+func (s *Server) reconnectAccount(ctx context.Context, st *store, secrets integration.SecretStore, conn integration.Connection, cred integration.Credential) (integration.Connection, error) {
+	ctx = context.WithoutCancel(ctx)
+	s.connMu.Lock()
+	s.mu.Lock()
+	existing, err := st.connectionByLabel(conn.Provider, conn.Label)
+	oldSecret := ""
+	if err == nil {
+		oldSecret, err = st.connectionSecret(existing.ID)
+	}
+	s.mu.Unlock()
+	if errors.Is(err, errNoConnection) {
+		s.connMu.Unlock()
+		return s.saveConnection(ctx, st, secrets, conn, cred)
+	}
+	defer s.connMu.Unlock()
+	if err != nil {
+		return conn, err
+	}
+	secretID, err := newSecretID()
+	if err != nil {
+		return conn, err
+	}
+	if err := secrets.Set(ctx, secretName(secretID), cred); err != nil {
+		_ = secrets.Delete(ctx, secretName(secretID))
+		return conn, &credentialError{err}
+	}
+	s.mu.Lock()
+	err = st.reconnect(existing.ID, conn.Scopes, secretID)
+	s.mu.Unlock()
+	if err != nil {
+		_ = secrets.Delete(ctx, secretName(secretID))
+		return conn, err
+	}
+	if oldSecret != "" {
+		if err := secrets.Delete(ctx, secretName(oldSecret)); err != nil {
+			log.Printf("integration %s: connection %d: delete the credential it had before it was connected again: %v", conn.Provider, existing.ID, err)
+		}
+	}
+	existing.Scopes = conn.Scopes
+	log.Printf("integration %s: %q was connected again: connection %d has a new credential", conn.Provider, existing.Label, existing.ID)
+	return existing, nil
 }
 
 // intersection returns the elements of a that are in b.
@@ -539,14 +611,18 @@ func (s *Server) removeConnection(ctx context.Context, st *store, secrets integr
 type grantRequest struct {
 	Enabled *bool    `json:"enabled"`
 	Scopes  []string `json:"scopes"`
+	// Resources are the selected resources of the connection the grant
+	// gives; none if absent.
+	Resources []integration.ResourceGrant `json:"resources"`
 }
 
 // decodeGrant reads a grant for the connection or writes an error. An
 // enabled grant needs at least one of the connection's scopes; one that
-// is not enabled has none.
-func decodeGrant(w http.ResponseWriter, r *http.Request, conn integration.Connection) (integration.Grant, bool) {
+// is not enabled has none. The resources it gives must be in selection,
+// the connection's, with no more access than there.
+func decodeGrant(w http.ResponseWriter, r *http.Request, conn integration.Connection, selection []integration.Resource) (integration.Grant, bool) {
 	var req grantRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return integration.Grant{}, false
 	}
@@ -554,7 +630,7 @@ func decodeGrant(w http.ResponseWriter, r *http.Request, conn integration.Connec
 		writeError(w, http.StatusBadRequest, "enabled is required")
 		return integration.Grant{}, false
 	}
-	g := integration.Grant{Enabled: *req.Enabled, Scopes: []string{}}
+	g := integration.Grant{Enabled: *req.Enabled, Scopes: []string{}, Resources: []integration.ResourceGrant{}}
 	if g.Enabled {
 		var err error
 		if g.Scopes, err = integration.NormalizeScopes(req.Scopes, conn.Scopes); err != nil {
@@ -563,6 +639,10 @@ func decodeGrant(w http.ResponseWriter, r *http.Request, conn integration.Connec
 		}
 		if len(g.Scopes) == 0 {
 			writeError(w, http.StatusBadRequest, "scopes: choose at least one to enable the integration")
+			return g, false
+		}
+		if g.Resources, err = integration.NormalizeResources(req.Resources, selection); err != nil {
+			writeError(w, http.StatusBadRequest, "resources: "+err.Error())
 			return g, false
 		}
 	}
@@ -622,11 +702,15 @@ func (s *Server) setSectionIntegration(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		conn, err = st.connection(connID)
 	}
+	var selection []integration.Resource
+	if err == nil {
+		selection, err = st.resources(connID)
+	}
 	if err != nil {
 		writeIntegrationError(w, "read the section's integrations", err)
 		return
 	}
-	g, ok := decodeGrant(w, r, conn)
+	g, ok := decodeGrant(w, r, conn, selection)
 	if !ok {
 		return
 	}
@@ -639,7 +723,7 @@ func (s *Server) setSectionIntegration(w http.ResponseWriter, r *http.Request) {
 		writeIntegrationError(w, "save the section's integrations", err)
 		return
 	}
-	log.Printf("section %d: integration %s (connection %d): enabled=%t scopes=%s", id, conn.Provider, connID, g.Enabled, strings.Join(g.Scopes, ","))
+	log.Printf("section %d: integration %s (connection %d): enabled=%t scopes=%s resources=%d", id, conn.Provider, connID, g.Enabled, strings.Join(g.Scopes, ","), len(g.Resources))
 	s.writeSectionIntegrationsLocked(w, st, id)
 }
 
@@ -711,7 +795,12 @@ func (s *Server) changeWorkspaceIntegration(w http.ResponseWriter, r *http.Reque
 	}
 	var grant *integration.Grant
 	if set {
-		g, ok := decodeGrant(w, r, conn)
+		selection, err := st.resources(connID)
+		if err != nil {
+			writeIntegrationError(w, "read the connection", err)
+			return
+		}
+		g, ok := decodeGrant(w, r, conn, selection)
 		if !ok {
 			return
 		}
@@ -733,7 +822,7 @@ func (s *Server) changeWorkspaceIntegration(w http.ResponseWriter, r *http.Reque
 	if grant == nil {
 		log.Printf("workspace %s: integration %s (connection %d): follows its section again", ws.Name, conn.Provider, connID)
 	} else {
-		log.Printf("workspace %s: integration %s (connection %d): enabled=%t scopes=%s", ws.Name, conn.Provider, connID, grant.Enabled, strings.Join(grant.Scopes, ","))
+		log.Printf("workspace %s: integration %s (connection %d): enabled=%t scopes=%s resources=%d", ws.Name, conn.Provider, connID, grant.Enabled, strings.Join(grant.Scopes, ","), len(grant.Resources))
 	}
 	s.writeWorkspaceIntegrationsLocked(w, st, ws)
 }

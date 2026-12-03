@@ -9,8 +9,9 @@
 // never talks to Google with them. Agents get tools (tools.go) that Mosso
 // runs for them, and every call is checked twice before Google is asked:
 // by the framework (may this workspace use the account, for reading or for
-// writing?) and against the files the user selected for the connection
-// (is it this file, and may it be changed?).
+// writing?) and against the files the user gave the workspace or its
+// section, of those selected for the connection (is it this file, and may
+// it be changed?).
 package google
 
 import (
@@ -124,12 +125,17 @@ func New(auth integration.Authorizer, cfg Config) *Provider {
 func (p *Provider) Info() integration.Info {
 	info := integration.Info{
 		ID: ProviderID, Name: "Google",
-		Description: "Google Drive files and Google Sheets. After connecting, select the files and spreadsheets Mosso may use, each read-only or read/write: agents reach nothing else in the account.",
+		Description: "Google Drive files and Google Sheets. After connecting, select the files and spreadsheets Mosso may use, each read-only or read/write, then choose which of them each section or workspace gets. Signing in to an account that is connected already renews its connection.",
 		Scopes: []integration.Scope{
-			{ID: ScopeRead, Name: "Read selected files", Description: "List and read the files and spreadsheets selected for the connection."},
-			{ID: ScopeWrite, Name: "Change selected files", Description: "Write to the selected files and spreadsheets that are marked read/write."},
+			{ID: ScopeRead, Name: "Read allowed files", Description: "List and read the files and spreadsheets it was given."},
+			{ID: ScopeWrite, Name: "Change allowed files", Description: "Write to the files and spreadsheets it was given for reading and writing."},
 		},
 		OAuth: true, Resources: true, ResourceNoun: "files",
+		// One refresh token per account: revoking a token with Google can
+		// end the access of the account's other tokens for the same OAuth
+		// client, so two connections of an account would not be
+		// independent. Signing in again renews the connection instead.
+		OneConnectionPerAccount: true,
 	}
 	if p.cfg.ClientID == "" || p.cfg.ClientSecret == "" {
 		info.Unavailable = "Google is not set up: create an OAuth client in the Google Cloud console and start Mosso with " + EnvClientID + " and " + EnvClientSecret + " (see docs/google.md)."
@@ -209,8 +215,8 @@ func (p *Provider) Exchange(ctx context.Context, req integration.OAuthRequest, c
 	case slices.Contains(granted, driveReadonly):
 		scopes = []string{ScopeRead}
 	default:
-		// Nothing is kept: have Google forget the token too.
-		_ = p.revokeToken(ctx, tok.RefreshToken)
+		// The token is dropped, not revoked: revoking it could end the
+		// access of a connection this account already has.
 		return integration.Account{}, errors.New("access to Google Drive was not granted on Google's consent page")
 	}
 	raw, _ := json.Marshal(credential{RefreshToken: tok.RefreshToken})
@@ -224,18 +230,20 @@ func (p *Provider) Exchange(ctx context.Context, req integration.OAuthRequest, c
 		} `json:"user"`
 	}
 	if err := p.getJSON(ctx, cred, p.cfg.DriveURL+"/about?fields=user(emailAddress,displayName)", &about); err != nil {
-		_ = p.revokeToken(ctx, tok.RefreshToken)
-		return integration.Account{}, fmt.Errorf("Google gave access, but Mosso could not read the account's name: %w", err)
+		return integration.Account{}, fmt.Errorf("Google gave access, but Mosso could not read which account it is: %w", err)
 	}
-	label := about.User.Email
+	// The address is what tells accounts apart: a connected account that
+	// signs in again renews its connection.
+	label := strings.ToLower(strings.TrimSpace(about.User.Email))
 	if label == "" {
-		label = about.User.Name
+		return integration.Account{}, errors.New("Google gave access, but did not say which account it is")
 	}
 	return integration.Account{Label: label, Credential: cred, Scopes: scopes}, nil
 }
 
 // Revoke implements integration.Revoker: Google forgets the refresh token
-// and the access tokens made from it.
+// and the access tokens made from it. Google may end all of Mosso's access
+// to the account with it, which is why an account has one connection.
 func (p *Provider) Revoke(ctx context.Context, cred integration.Credential) error {
 	c, err := parseCredential(cred)
 	if err != nil {

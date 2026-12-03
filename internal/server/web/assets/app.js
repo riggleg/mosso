@@ -447,7 +447,7 @@ function showOAuthReturn() {
   openSettings(true);
   integrationsError(back.ok ? "" : back.message);
   const note = $("integrations-note");
-  note.textContent = back.ok ? `${back.message} It is not used anywhere yet: select what Mosso may use below, then enable it for a section or a workspace.` : "";
+  note.textContent = back.ok ? `${back.message} Select what Mosso may use below, then choose which of it each section or workspace gets, in the section's dialog or the workspace's Integrations.` : "";
   note.classList.toggle("hidden", !back.ok);
 }
 
@@ -594,8 +594,9 @@ async function revokeConnection(conn, button) {
 
 // grantEditor builds one connection's controls: in the section dialog a
 // tick box (on or off), in the workspace dialog a menu that can also
-// follow the section. The scopes show while it is on. value() is what the
-// controls say, for Integrations.change.
+// follow the section. The scopes and, for a provider with resources, the
+// files it gives show while it is on. value() is what the controls say,
+// for Integrations.change.
 function grantEditor(row, forWorkspace, hasSection) {
   const p = providerOf(row.connection);
   const name = Integrations.connectionName(p, row.connection);
@@ -616,10 +617,50 @@ function grantEditor(row, forWorkspace, hasSection) {
     head = h("label", { class: "inline" }, toggle, name);
   }
   const mode = () => (forWorkspace ? toggle.value : toggle.checked ? "on" : "off");
-  const sync = () => scopes.el.classList.toggle("hidden", mode() !== "on");
+  // The files this grant gives, of the ones selected for the connection.
+  // None unless chosen here: selecting a file in Settings gives it to no
+  // section or workspace.
+  const files = p.resources ? h("div", { class: "grant-resources" }) : null;
+  let selection = row.resources;
+  const chosen = Integrations.startResources(row, forWorkspace);
+  const drawFiles = () => {
+    if (!files) return;
+    const noun = p.resource_noun || "resources";
+    if (!selection) return files.replaceChildren(h("p", { class: "muted small-text", text: "Loading…" }));
+    if (!selection.length) return files.replaceChildren(h("p", { class: "muted small-text", text: `No ${noun} are selected for this account yet, so there is nothing to give. Select them in Settings (${noun[0].toUpperCase() + noun.slice(1)}, next to the account).` }));
+    files.replaceChildren(
+      h("p", { class: "small-text", text: `Which of the account's selected ${noun} it gets. None unless you choose.` }),
+      ...Integrations.resourceChoices(selection, chosen).map((c) => {
+        const pick = h("select", { class: "compact", "aria-label": `${name}: ${c.name}` }, ...c.options.map((o) => h("option", { value: o, text: Integrations.choiceName(o) })));
+        pick.value = c.value;
+        chosen[c.id] = c.value;
+        pick.addEventListener("change", () => (chosen[c.id] = pick.value));
+        return h("div", { class: "grant-resource" }, h("span", { class: "res-name", text: c.name, title: c.options.includes("write") ? "" : "Read-only for the connection (Settings)" }), h("span", { class: "muted small-text", text: c.kind }), pick);
+      }),
+    );
+  };
+  drawFiles();
+  if (files && !selection) {
+    // A section that does not exist yet has no rows from the server.
+    api("GET", `/integrations/connections/${row.connection.id}/resources`)
+      .then((data) => (selection = data.resources))
+      .catch(() => (selection = []))
+      .then(drawFiles);
+  }
+  const sync = () => {
+    scopes.el.classList.toggle("hidden", mode() !== "on");
+    if (files) files.classList.toggle("hidden", mode() !== "on");
+  };
   toggle.addEventListener("change", sync);
   sync();
-  return { el: h("div", { class: "grant" }, head, scopes.el), row, name, mode, value: () => ({ mode: mode(), scopes: scopes.ticked() }) };
+  return {
+    el: h("div", { class: "grant" }, head, scopes.el, files),
+    row,
+    name,
+    mode,
+    value: () => ({ mode: mode(), scopes: scopes.ticked(), resources: { ...chosen } }),
+    selection: () => selection || [],
+  };
 }
 
 // grantChanges works out the requests that save a dialog's editors. It
@@ -627,7 +668,7 @@ function grantEditor(row, forWorkspace, hasSection) {
 function grantChanges(editors, forWorkspace) {
   const out = [];
   for (const ed of editors) {
-    const c = Integrations.change(ed.row, forWorkspace, ed.value());
+    const c = Integrations.change(ed.row, forWorkspace, ed.value(), ed.selection());
     if (c && c.error) throw new Error(`${ed.name}: ${c.error}`);
     if (c) out.push({ ...c, connection: ed.row.connection.id });
   }

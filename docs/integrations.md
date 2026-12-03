@@ -19,8 +19,8 @@ do not use this framework.
 | **Provider** | An external service Mosso knows how to talk to. It declares its **scopes** (permissions such as `issues:read`) and what you enter to connect an account. Compiled into Mosso and registered at start. |
 | **Connection** | One connected account of a provider. Its scopes are the most it can ever be used for, chosen when you connect it. You can connect several accounts of the same provider. |
 | **Credential** | The connection's secret (a token, say). Kept in the host's secret store, never in the database, an API response, a log or a sandbox. |
-| **Grant** | Enables a connection, with all or some of its scopes, for a **section** or for one **workspace**. |
-| **Resource** | For providers that have them (Google: files): one thing of the account that you selected for the connection, read-only or read/write. Such a connection reaches nothing else. |
+| **Grant** | Enables a connection, with all or some of its scopes, for a **section** or for one **workspace**. For a provider with resources it also names the resources it gives, each read-only or read/write; none by default. |
+| **Resource** | For providers that have them (Google: files): one thing of the account that you selected for the connection, read-only or read/write. The selection is the most a grant can give; a section or workspace reaches the part of it that its grant names, and nothing else. |
 
 ### Who may use what
 
@@ -28,12 +28,15 @@ A new connection is enabled nowhere: **no grant, no access**. For a workspace
 and a connection:
 
 1. If the **workspace** has its own grant, that decides, alone. It can switch
-   the integration on, switch it off, or give other scopes than the section
-   does (fewer or more, within the connection's).
+   the integration on, switch it off, or give other scopes and other
+   resources than the section does (fewer or more, within the connection's).
 2. Otherwise the grant of the workspace's **section** decides.
 3. Otherwise there is no access.
 
 A scope the connection does not have is never given, whatever a grant says.
+The same goes for resources: a grant gives the resources it names, of those
+selected for the connection, with at most the access the selection allows.
+A grant that names none gives none.
 
 Unlike the rest of a section's configuration, grants are **not copied** into
 workspaces when they are created. They are read every time a credential is
@@ -73,16 +76,17 @@ section's dialog, or choose *Off for this workspace* in the workspace's.
   provider checks the credential before anything is saved.
 - **Select what it may reach** (providers with resources): **Files** next
   to the account. Search or paste a link, **Add**, and choose *Read only*
-  or *Read and write* for each. Nothing is reachable until something is
-  selected.
+  or *Read and write* for each. This is the most any section or workspace
+  can be given; it gives nobody anything yet.
 - **Revoke an account**: **Revoke** next to it in the same place.
 - **Enable it for a section**: edit the section (**⋯** on its header),
-  expand *Integrations*, tick the account and the scopes, and save. It also
-  works while creating a section.
+  expand *Integrations*, tick the account and the scopes, choose for each
+  selected file *No access* (the default), *Read only* or *Read and write*,
+  and save. It also works while creating a section.
 - **Override it for a workspace**: **Integrations** in the workspace's
   header (shown once an account is connected). For each account choose
-  *Follow the section*, *On for this workspace* (with scopes) or *Off for
-  this workspace*.
+  *Follow the section*, *On for this workspace* (with scopes and files of
+  its own) or *Off for this workspace*.
 
 ## Where credentials are kept
 
@@ -182,9 +186,8 @@ Limitations:
   [SECURITY.md](../SECURITY.md)): whoever can reach it can connect, enable
   and revoke integrations, as they can do everything else. They cannot read
   a credential back through the API.
-- A connection's resources are shared by every section and workspace it is
-  enabled for; grants choose scopes, not files. Connect the account twice
-  for two different selections.
+- A workspace's own grant replaces its section's as a whole; it cannot add
+  one file to what the section gives without naming the others too.
 
 ## Writing a provider
 
@@ -255,9 +258,12 @@ short-lived tokens in memory only.
 
 ### Resources
 
-The selection is rows in the database (`integration_resources`), changed
-only by the user through the API below. `Authorize` returns it with the
-credential, read at that moment:
+The selection is rows in the database (`integration_resources`), and so is
+what each grant gives of it (`integration_grant_resources`); both are
+changed only by the user through the API below. `Authorize` returns, with
+the credential, the resources **this workspace** may use: the ones its
+deciding grant names that are still selected, each with the lesser of the
+two access levels (`integration.Effective`), read at that moment:
 
 ```go
 auth, err := authorizer.Authorize(ctx, integration.Request{Workspace: ws, Provider: "google", Scope: "files:write"})
@@ -266,10 +272,25 @@ if err != nil {
 }
 res, err := auth.Resource(fileID, true) // true: the action changes it
 if err != nil {
-	return err // wraps integration.ErrDenied: not selected, or read-only
+	return err // wraps integration.ErrDenied: not given to this workspace, or read-only for it
 }
 // Only now ask the service, about res.ID.
 ```
+
+Lowering a selected resource to read-only lowers every grant of it, and
+unselecting it removes it from every grant, so neither comes back when the
+selection is widened again.
+
+### One connection per account
+
+A provider sets `Info.OneConnectionPerAccount` when two credentials of one
+account are not independent (Google: revoking one token can end the
+others). Connecting an account that already has a connection (same
+provider and label) then replaces that connection's credential and scopes,
+and keeps its ID, resources and grants. The new credential is stored under
+a new identifier before the connection points to it, and the old one is
+deleted last, so a failure leaves the connection working. A credential that
+is not kept (a failed sign-in) is dropped, not revoked with the service.
 
 Everything a provider does for a workspace afterwards goes through the
 **authorization interface**, which is the only way to a credential:
@@ -317,9 +338,12 @@ provider that skips it is a security bug:
   Resource identifiers in tool arguments are untrusted input: validate
   them, and do not let them select another account, tenant or API host.
   Prefer credentials that the service itself restricts to those resources.
-  A provider with `Info.Resources` gets the user's allow-list from
+  A provider with `Info.Resources` gets the workspace's allow-list from
   `Authorize` and checks each resource with `Authorization.Resource`
   before asking the service anything.
+- Do not let an agent hand the service something it evaluates with more
+  reach than the resource (a formula, a query, a template): the allow-list
+  cannot bound that. Google's sheet writes are RAW for this reason.
 - Treat what the service returns as untrusted too: it reaches the agent's
   context, and may carry instructions written by someone else.
 - Never read the secret store or the database directly.
@@ -358,15 +382,15 @@ credentials. No response contains a credential.
 | `DELETE /integrations/connections/{id}` | Revokes. `200` with `{"revoked": true}` and, if the service did not confirm, a `"warning"`. `404` unknown connection; `500` if the credential could not be deleted (nothing changes then). |
 | `POST /integrations/oauth/start`, `GET /integrations/oauth/callback` | Connecting an account of an OAuth provider in the browser; see [google.md](google.md#api). |
 | `GET`, `POST /integrations/connections/{id}/resources`, `GET …/resources/search`, `PATCH`, `DELETE …/resources/{resource}` | The resources selected for a connection; see [google.md](google.md#api). `400` for a provider without resources. |
-| `GET /sections/{id}/integrations` | `{"integrations": [{"connection", "section": grant or null, "access"}]}`, one per connection. A grant is `{"enabled", "scopes"}`; `access` is `{"enabled", "scopes", "source"}` with source `section` or `none`. |
-| `POST /sections/{id}/integrations/{connection}` | Body: `{"enabled": true, "scopes": ["issues:read"]}` or `{"enabled": false}`. `200` with the section's integrations. `400` if a scope is not one of the connection's, or enabled without scopes. |
+| `GET /sections/{id}/integrations` | `{"integrations": [{"connection", "section": grant or null, "access"}]}`, one per connection. A grant is `{"enabled", "scopes", "resources": [{"id", "access"}]}`; `access` is `{"enabled", "scopes", "source", "resources"}` with source `section` or `none`, and the resources really reachable; each row also has `"resources"`, the connection's selection a grant can choose from. |
+| `POST /sections/{id}/integrations/{connection}` | Body: `{"enabled": true, "scopes": ["issues:read"], "resources": [{"id": "…", "access": "read"}]}` or `{"enabled": false}`; `resources` defaults to none. `200` with the section's integrations. `400` if a scope is not one of the connection's, enabled without scopes, or a resource is not selected for the connection or is given more access than the selection allows. |
 | `GET /workspaces/{name}/integrations` | `{"section_id", "integrations": [{"connection", "section": grant or null, "workspace": grant or null, "access"}]}`; source is `workspace`, `section` or `none`. |
 | `POST /workspaces/{name}/integrations/{connection}` | Sets the workspace's own grant (same body); `{"enabled": false}` switches off what the section enables. `200` with the workspace's integrations; `409` while the workspace is not saved yet. |
 | `DELETE /workspaces/{name}/integrations/{connection}` | Removes the workspace's own grant: it follows its section again. `200` with the workspace's integrations. |
 
 ## Storage
 
-Migrations 5 to 7 add three tables (see [history.md](history.md#schema)):
+Migrations 5 to 8 add four tables (see [history.md](history.md#schema)):
 
 - `integration_connections`: `id` (`AUTOINCREMENT`, so never reused),
   `provider`, `label`, `scopes` (JSON array), `created_at`, and
@@ -378,6 +402,14 @@ Migrations 5 to 7 add three tables (see [history.md](history.md#schema)):
   and workspace. Rows go with their connection, section or workspace
   (`ON DELETE CASCADE`). A section only has a row while the integration is
   enabled for it; a workspace's row with `enabled = 0` is its "off".
+- `integration_resources` (migration 7): `connection_id`, `resource_id`
+  (the service's ID), `name`, `kind`, `url`, `access` (`read` or `write`),
+  `added_at`. One row per connection and resource; rows go with their
+  connection.
+- `integration_grant_resources` (migration 8): `connection_id`, `section_id`
+  or `workspace_id` (exactly one: whose grant), `resource_id`, `access`. A
+  grant without rows gives no resource. Rows go with the selected resource
+  (and so with the connection), the section or the workspace.
 
 ## Tests
 

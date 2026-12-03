@@ -176,7 +176,7 @@ func access(t *testing.T, h http.Handler, path string, connection int64) integra
 
 func wantAccess(t *testing.T, got integration.Access, source string, scopes ...string) {
 	t.Helper()
-	want := integration.Access{Enabled: len(scopes) > 0, Scopes: append([]string{}, scopes...), Source: source}
+	want := integration.Access{Enabled: len(scopes) > 0, Scopes: append([]string{}, scopes...), Source: source, Resources: []integration.ResourceGrant{}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("access = %+v, want %+v", got, want)
 	}

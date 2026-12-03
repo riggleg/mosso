@@ -250,6 +250,8 @@ func fakeIntegrations(t *testing.T, srv *Server) {
 		}
 	}
 	do(t, h, http.MethodPost, "/sections/"+sid(perx.ID)+"/integrations/"+sid(all.ID), grantBody(t, "issues:read", "issues:write"))
+	// The section gets one of the Google account's two files, to read.
+	do(t, h, http.MethodPost, "/sections/"+sid(perx.ID)+"/integrations/"+sid(gconn.ID), filesGrant(t, false, "doc-roadmap-00001", "read"))
 	do(t, h, http.MethodPost, "/sections/"+sid(perx.ID)+"/integrations/"+sid(readOnly.ID), grantBody(t, "issues:read"))
 	var list struct {
 		Workspaces []testSectionWorkspace `json:"workspaces"`

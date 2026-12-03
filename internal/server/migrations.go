@@ -99,6 +99,22 @@ var migrations = []string{
 		added_at      TEXT NOT NULL,
 		PRIMARY KEY (connection_id, resource_id)
 	);`,
+	// 8: the resources of a connection that a grant gives its section or
+	// workspace, and how. A grant without rows here gives none: selecting
+	// a file for a connection does not hand it to anyone. Rows go with the
+	// selected resource, and so with the connection, and with the section
+	// or the workspace.
+	`CREATE TABLE integration_grant_resources (
+		connection_id INTEGER NOT NULL,
+		section_id    INTEGER REFERENCES sections (id) ON DELETE CASCADE, -- the grant is this section's, or
+		workspace_id  TEXT REFERENCES workspaces (id) ON DELETE CASCADE,  -- this workspace's
+		resource_id   TEXT NOT NULL,
+		access        TEXT NOT NULL CHECK (access IN ('read', 'write')),  -- never more than the selected resource's
+		CHECK ((section_id IS NULL) <> (workspace_id IS NULL)),
+		FOREIGN KEY (connection_id, resource_id) REFERENCES integration_resources (connection_id, resource_id) ON DELETE CASCADE
+	);
+	CREATE UNIQUE INDEX integration_grant_resources_section ON integration_grant_resources (connection_id, section_id, resource_id) WHERE section_id IS NOT NULL;
+	CREATE UNIQUE INDEX integration_grant_resources_workspace ON integration_grant_resources (connection_id, workspace_id, resource_id) WHERE workspace_id IS NOT NULL;`,
 }
 
 // migrate applies the migrations the database has not seen yet, each in

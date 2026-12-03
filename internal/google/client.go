@@ -37,7 +37,7 @@ type tokenResponse struct {
 
 // errReconnect means Google no longer accepts a connection's refresh
 // token: the user revoked Mosso's access, or the token expired.
-var errReconnect = errors.New("Google no longer accepts this connection (the access was removed in the Google account, or it expired). Ask the user to revoke it in Mosso's Settings and connect the Google account again")
+var errReconnect = errors.New("Google no longer accepts this connection (the access was removed in the Google account, or it expired). Ask the user to sign in to the Google account again in Mosso's Settings (Connect Google); its files and grants are kept")
 
 // token asks Google's token endpoint for tokens, with the OAuth client.
 // Its errors never contain a token, a code or the client secret.
