@@ -8,7 +8,7 @@ the web UI and saved in Mosso's database, is preselected for new workspaces
 ## Use it
 
 - **Default model.** The sidebar footer shows *Model* with the current
-  default. Click **Change**, pick a model in *Settings for new workspaces*
+  default. Click **Change**, pick a model in *Settings*
   and save (the same dialog has the sandbox image and setup script; see
   [sandbox-environment.md](sandbox-environment.md)). The choice is saved in
   the SQLite database (see [history.md](history.md)), so it survives

@@ -78,6 +78,25 @@ func Write(ctx context.Context, account, label, secret string) error {
 	return nil
 }
 
+// Delete removes the secret stored for account. Removing one that does not
+// exist is not an error.
+func Delete(ctx context.Context, account string) error {
+	if !Available() {
+		return errors.New("the macOS Keychain is only available on macOS")
+	}
+	// Its output describes the deleted item: discard it.
+	cmd := exec.CommandContext(ctx, securityTool, "delete-generic-password", "-s", Service, "-a", account)
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == errSecItemNotFound {
+			return nil
+		}
+		return fmt.Errorf("delete secret from macOS Keychain: %w", err)
+	}
+	return nil
+}
+
 // Store saves a secret for account in the login Keychain, replacing any
 // existing one. `security` prompts for the value on the terminal without
 // echoing it, so the secret never appears in arguments or shell history.

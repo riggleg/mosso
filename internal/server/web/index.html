@@ -9,6 +9,7 @@
   <script src="/assets/markdown.js" defer></script>
   <script src="/assets/attachments.js" defer></script>
   <script src="/assets/sections.js" defer></script>
+  <script src="/assets/integrations.js" defer></script>
   <script src="/assets/github.js" defer></script>
   <script src="/assets/queue.js" defer></script>
   <script src="/assets/app.js" defer></script>
@@ -54,6 +55,7 @@
         <div class="ws-meta">
           <span id="ws-expiry" class="muted"></span>
           <select id="ws-section" class="compact" title="Section: where this workspace is listed. Moving it keeps its configuration, sandbox and instructions." aria-label="Section"></select>
+          <button id="ws-integrations" class="hidden" type="button" title="The connected accounts this workspace may use. They follow its section unless you change them here.">Integrations</button>
           <span id="ws-prs" class="pr-links"></span>
           <button id="resume" class="hidden" type="button" title="Start a new sandbox session from the saved snapshot and fetch what Claude did meanwhile">Resume sandbox</button>
           <button id="publish" type="button">Create PR</button>
@@ -169,7 +171,8 @@
 
   <dialog id="settings-dialog" class="wide">
     <form id="settings-form">
-      <h2>Settings for new workspaces</h2>
+      <h2>Settings</h2>
+      <h3>Defaults for new workspaces</h3>
       <label>Claude model
         <select id="settings-model"></select>
       </label>
@@ -183,8 +186,15 @@
       <p class="muted small-text">The setup script runs with <code>bash -e -o pipefail</code> in the checkout, before Claude starts, and never gets your Claude or GitHub tokens. <code>~/.local/bin</code> and mise's shims are on Claude's PATH; for anything else, append <code>export</code> lines to <code>$MOSSO_ENV</code>. If it fails, the workspace is not created. All of these are preselected in the New workspace dialog, where you can change them; existing workspaces keep theirs. Mosso saves them in its database.</p>
       <p id="settings-error" class="error-text hidden"></p>
       <div class="dialog-actions">
-        <button id="settings-cancel" type="button">Cancel</button>
-        <button id="settings-submit" class="primary" type="submit">Save</button>
+        <button id="settings-submit" class="primary" type="submit">Save defaults</button>
+      </div>
+      <h3 id="integrations-heading">Integrations</h3>
+      <p class="muted small-text">Connect external accounts here. A connected account is not used anywhere until you enable it, with the scopes you choose, for a section (in the section's dialog) or for one workspace (<em>Integrations</em> in its header). <span id="integrations-storage"></span> Sandboxes, and so Claude, never get a credential: Mosso uses it on this machine, for the workspaces you allowed.</p>
+      <ul id="connections" class="connections" aria-label="Connected accounts"></ul>
+      <div id="integration-providers"></div>
+      <p id="integrations-error" class="error-text hidden"></p>
+      <div class="dialog-actions">
+        <button id="settings-cancel" type="button">Close</button>
       </div>
     </form>
   </dialog>
@@ -219,6 +229,11 @@
           <textarea id="section-setup" class="code-input" rows="6" spellcheck="false" autocapitalize="off"></textarea>
         </label>
       </details>
+      <details id="section-integrations" class="env-section hidden">
+        <summary>Integrations <span id="section-integrations-summary" class="muted"></span></summary>
+        <div id="section-integration-list"></div>
+        <p class="muted small-text">The connected accounts workspaces in this section may use, and with which scopes. Unlike the rest of the section, this is not copied into workspaces: it applies to the section's existing workspaces too, and changes take effect at once. A workspace can override it (<em>Integrations</em> in its header). Connect accounts in Settings.</p>
+      </details>
       <label class="inline"><input id="section-default" type="checkbox"> Preselect this section for new workspaces</label>
       <p class="muted small-text">New workspaces in this section start from this configuration; you can change any of it in the New workspace dialog. Each workspace keeps what it was created with: editing or deleting the section never changes existing workspaces, and moving a workspace only changes where it is listed.</p>
       <p id="section-error" class="error-text hidden"></p>
@@ -228,6 +243,19 @@
         <span class="spacer"></span>
         <button id="section-cancel" type="button">Cancel</button>
         <button id="section-submit" class="primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="ws-integrations-dialog" class="wide">
+    <form id="ws-integrations-form" autocomplete="off">
+      <h2>Integrations for this workspace</h2>
+      <p id="ws-integrations-help" class="muted small-text"></p>
+      <div id="ws-integration-list"></div>
+      <p id="ws-integrations-error" class="error-text hidden"></p>
+      <div class="dialog-actions">
+        <button id="ws-integrations-cancel" type="button">Cancel</button>
+        <button id="ws-integrations-submit" class="primary" type="submit">Save</button>
       </div>
     </form>
   </dialog>

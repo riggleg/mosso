@@ -130,6 +130,14 @@ tools are the same for one pull request or five. **Create PR** still
 publishes the working branch into the base branch, and is the same pull
 request as the one Claude opened from it.
 
+## Integrations
+
+A section can also enable connected external accounts for its workspaces,
+with chosen scopes (*Integrations* in the section dialog). Unlike the
+configuration above, that is not copied into workspaces: it applies to the
+section's current workspaces, existing ones included, and a workspace can
+override it. See [integrations.md](integrations.md).
+
 ## API
 
 Sections only need the database, so they work without Vercel credentials,

@@ -15,6 +15,7 @@ import (
 	_ "modernc.org/sqlite" // the SQLite driver, in pure Go (no cgo)
 
 	"github.com/riggleg/mosso/internal/github"
+	"github.com/riggleg/mosso/internal/integration"
 	"github.com/riggleg/mosso/internal/vercel"
 )
 
@@ -471,5 +472,142 @@ func (st *store) deleteSection(id int64) error {
 			return errNoSection
 		}
 		return nil
+	})
+}
+
+// errNoConnection is an integration connection ID that does not exist.
+var errNoConnection = errors.New("no such connection")
+
+// scopesJSON is how scopes are stored: a JSON array.
+func scopesJSON(scopes []string) string {
+	if scopes == nil {
+		scopes = []string{}
+	}
+	b, _ := json.Marshal(scopes)
+	return string(b)
+}
+
+func parseScopes(s string) ([]string, error) {
+	scopes := []string{}
+	err := json.Unmarshal([]byte(s), &scopes)
+	return scopes, err
+}
+
+func scanConnection(row interface{ Scan(...any) error }) (integration.Connection, error) {
+	var c integration.Connection
+	var scopes, created string
+	if err := row.Scan(&c.ID, &c.Provider, &c.Label, &scopes, &created); err != nil {
+		return c, err
+	}
+	c.CreatedAt = parseTime(created)
+	var err error
+	c.Scopes, err = parseScopes(scopes)
+	return c, err
+}
+
+// connections returns the integration connections, oldest first: all of
+// them, or only a provider's.
+func (st *store) connections(provider string) ([]integration.Connection, error) {
+	rows, err := st.db.Query(`SELECT id, provider, label, scopes, created_at FROM integration_connections
+		WHERE ? = '' OR provider = ? ORDER BY id`, provider, provider)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []integration.Connection{}
+	for rows.Next() {
+		c, err := scanConnection(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// connection returns the connection with the ID, or errNoConnection.
+func (st *store) connection(id int64) (integration.Connection, error) {
+	c, err := scanConnection(st.db.QueryRow(`SELECT id, provider, label, scopes, created_at FROM integration_connections WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, errNoConnection
+	}
+	return c, err
+}
+
+// addConnection saves a new connection and returns it with its ID.
+func (st *store) addConnection(c integration.Connection) (integration.Connection, error) {
+	c.CreatedAt = time.Now().UTC().Truncate(time.Microsecond) // as stored
+	if c.Scopes == nil {
+		c.Scopes = []string{}
+	}
+	res, err := st.db.Exec(`INSERT INTO integration_connections (provider, label, scopes, created_at) VALUES (?, ?, ?, ?)`,
+		c.Provider, c.Label, scopesJSON(c.Scopes), formatTime(c.CreatedAt))
+	if err != nil {
+		return c, err
+	}
+	c.ID, err = res.LastInsertId()
+	return c, err
+}
+
+// deleteConnection deletes a connection and, with it, every grant of it.
+func (st *store) deleteConnection(id int64) error {
+	res, err := st.db.Exec(`DELETE FROM integration_connections WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errNoConnection
+	}
+	return nil
+}
+
+// grants returns the grants of a section (0 for none) and of a workspace
+// ("" for none), each by connection ID.
+func (st *store) grants(sectionID int64, workspace string) (bySection, byWorkspace map[int64]integration.Grant, err error) {
+	rows, err := st.db.Query(`SELECT connection_id, section_id IS NOT NULL, enabled, scopes FROM integration_grants
+		WHERE section_id = ? OR workspace_id = ?`, nullID(sectionID), sql.NullString{String: workspace, Valid: workspace != ""})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	bySection, byWorkspace = map[int64]integration.Grant{}, map[int64]integration.Grant{}
+	for rows.Next() {
+		var id int64
+		var forSection bool
+		var g integration.Grant
+		var scopes string
+		if err := rows.Scan(&id, &forSection, &g.Enabled, &scopes); err != nil {
+			return nil, nil, err
+		}
+		if g.Scopes, err = parseScopes(scopes); err != nil {
+			return nil, nil, err
+		}
+		if forSection {
+			bySection[id] = g
+		} else {
+			byWorkspace[id] = g
+		}
+	}
+	return bySection, byWorkspace, rows.Err()
+}
+
+// setGrant saves the grant of a connection for a section (workspace "")
+// or for a workspace (sectionID 0), replacing the previous one; a nil
+// grant only removes it.
+func (st *store) setGrant(connection, sectionID int64, workspace string, g *integration.Grant) error {
+	if (sectionID == 0) == (workspace == "") {
+		return errors.New("a grant is for a section or for a workspace")
+	}
+	section, ws := nullID(sectionID), sql.NullString{String: workspace, Valid: workspace != ""}
+	return st.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM integration_grants WHERE connection_id = ? AND (section_id = ? OR workspace_id = ?)`, connection, section, ws); err != nil {
+			return err
+		}
+		if g == nil {
+			return nil
+		}
+		_, err := tx.Exec(`INSERT INTO integration_grants (connection_id, section_id, workspace_id, enabled, scopes, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			connection, section, ws, g.Enabled, scopesJSON(g.Scopes), formatTime(time.Now()))
+		return err
 	})
 }

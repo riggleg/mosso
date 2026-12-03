@@ -13,6 +13,7 @@ import (
 
 	"github.com/riggleg/mosso/internal/claude"
 	"github.com/riggleg/mosso/internal/github"
+	"github.com/riggleg/mosso/internal/integration"
 	"github.com/riggleg/mosso/internal/vercel"
 	"github.com/riggleg/mosso/internal/worker"
 )
@@ -95,6 +96,9 @@ func (s *Server) Restore(ctx context.Context, dbPath, legacyDir string) error {
 	s.mu.Lock()
 	s.store = st
 	s.imageCache = filepath.Join(filepath.Dir(dbPath), "images")
+	if s.secrets == nil {
+		s.secrets = integration.DefaultSecretStore(filepath.Dir(dbPath))
+	}
 	s.defaultImage, s.defaultSetupScript = image, script
 	// Deleting a section clears the setting; anything else unreadable
 	// means no default.

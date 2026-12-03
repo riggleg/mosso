@@ -18,6 +18,7 @@ import (
 
 	"github.com/riggleg/mosso/internal/claude"
 	"github.com/riggleg/mosso/internal/github"
+	"github.com/riggleg/mosso/internal/integration"
 	"github.com/riggleg/mosso/internal/vercel"
 	"github.com/riggleg/mosso/internal/worker"
 )
@@ -69,6 +70,13 @@ type Server struct {
 	// store saves workspaces and chats in the database; nil keeps them
 	// in memory only. Guarded by mu.
 	store *store
+	// providers are the integration providers this Mosso offers (see
+	// integrations.go); none yet. Registered before serving.
+	providers integration.Registry
+	// secrets keeps the credentials of integration connections on this
+	// machine. Restore sets it unless it is set already (tests); guarded
+	// by mu.
+	secrets integration.SecretStore
 
 	// ctx is cancelled by Shutdown; background work (Claude turns,
 	// workspace setup) derives from it instead of from a request.
@@ -174,6 +182,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /sections/{id}", s.updateSection)
 	mux.HandleFunc("DELETE /sections/{id}", s.deleteSection)
 	mux.HandleFunc("POST /sections/{id}/duplicate", s.duplicateSection)
+	// Integrations only need the database too.
+	mux.HandleFunc("GET /integrations", s.listIntegrations)
+	mux.HandleFunc("POST /integrations/connections", s.connectIntegration)
+	mux.HandleFunc("DELETE /integrations/connections/{connection}", s.revokeIntegration)
+	mux.HandleFunc("GET /sections/{id}/integrations", s.sectionIntegrations)
+	mux.HandleFunc("POST /sections/{id}/integrations/{connection}", s.setSectionIntegration)
+	mux.HandleFunc("GET /workspaces/{name}/integrations", s.workspaceIntegrations)
+	mux.HandleFunc("POST /workspaces/{name}/integrations/{connection}", s.setWorkspaceIntegration)
+	mux.HandleFunc("DELETE /workspaces/{name}/integrations/{connection}", s.resetWorkspaceIntegration)
 	// Reading saved workspaces and their conversations, and archiving,
 	// only need the database, so they work without Vercel credentials.
 	// Everything that touches a sandbox requires them.

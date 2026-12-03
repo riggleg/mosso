@@ -50,6 +50,10 @@ import (
 // cached locally can be shown. MOSSO_FAKE_SCENARIO=queue creates a
 // workspace in which each Claude turn takes a few seconds, to queue
 // messages while Claude works, cancel them, and watch them run.
+// MOSSO_FAKE_SCENARIO=integrations adds an imaginary integration provider
+// with two connected accounts, enabled for a section and overridden by one
+// of its workspaces, to look at Settings and the section and workspace
+// integration dialogs.
 func TestServeFakeForBrowser(t *testing.T) {
 	addr := os.Getenv("MOSSO_FAKE_ADDR")
 	if addr == "" {
@@ -133,6 +137,9 @@ func TestServeFakeForBrowser(t *testing.T) {
 	if scenario == "sections" {
 		fakeSections(t, srv.Handler())
 	}
+	if scenario == "integrations" {
+		fakeIntegrations(t, srv)
+	}
 	if scenario == "queue" {
 		rec := do(t, srv.Handler(), http.MethodPost, "/workspaces", `{"repo":"octo/widgets"}`)
 		var ws testWorkspace
@@ -213,6 +220,36 @@ func fakeSections(t *testing.T, h http.Handler) {
 		do(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/claude/messages", `{"prompt":"`+w.prompt+`"}`)
 		if w.end {
 			do(t, h, http.MethodDelete, "/workspaces/"+ws.Name, "")
+		}
+	}
+}
+
+// fakeIntegrations gives a fake Mosso the tests' integration provider,
+// connected accounts and sections and workspaces that use them.
+func fakeIntegrations(t *testing.T, srv *Server) {
+	// Never the real Keychain: credentials stay in memory.
+	withIntegrations(t, &fakeProvider{}, nil)(srv)
+	h := srv.Handler()
+	all := connectTracker(t, h)
+	readOnly := connectTracker(t, h, "issues:read")
+	fakeSections(t, h)
+	var perx section
+	for _, sec := range listSections(t, h) {
+		if sec.Name == "Perx API" {
+			perx = sec
+		}
+	}
+	do(t, h, http.MethodPost, "/sections/"+sid(perx.ID)+"/integrations/"+sid(all.ID), grantBody(t, "issues:read", "issues:write"))
+	do(t, h, http.MethodPost, "/sections/"+sid(perx.ID)+"/integrations/"+sid(readOnly.ID), grantBody(t, "issues:read"))
+	var list struct {
+		Workspaces []testSectionWorkspace `json:"workspaces"`
+	}
+	_ = json.Unmarshal(do(t, h, http.MethodGet, "/workspaces", "").Body.Bytes(), &list)
+	for _, ws := range list.Workspaces {
+		if ws.SectionID == perx.ID {
+			do(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/integrations/"+sid(all.ID), grantBody(t, "issues:read"))
+			t.Logf("workspace %s overrides its section's integrations", ws.Name)
+			break
 		}
 	}
 }

@@ -158,6 +158,22 @@ CREATE TABLE sections (           -- migration 4
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
+CREATE TABLE integration_connections ( -- migration 5
+    id         INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused
+    provider   TEXT NOT NULL,
+    label      TEXT NOT NULL,          -- the account, for the user
+    scopes     TEXT NOT NULL,          -- JSON array
+    created_at TEXT NOT NULL
+);
+CREATE TABLE integration_grants (      -- migration 5; for a section or for a workspace
+    connection_id INTEGER NOT NULL REFERENCES integration_connections (id) ON DELETE CASCADE,
+    section_id    INTEGER REFERENCES sections (id) ON DELETE CASCADE,
+    workspace_id  TEXT REFERENCES workspaces (id) ON DELETE CASCADE,
+    enabled       INTEGER NOT NULL,
+    scopes        TEXT NOT NULL,       -- JSON array
+    updated_at    TEXT NOT NULL,
+    CHECK ((section_id IS NULL) <> (workspace_id IS NULL))
+);
 ```
 
 `model`, `image`, `setup_script` and `instructions` are set when the
@@ -168,7 +184,10 @@ workspace is moved to another section; deleting a section sets it to NULL
 sandbox image and setup script for new workspaces, and the default
 section. `sections` holds the sections new workspaces start from. See
 [models.md](models.md), [sandbox-environment.md](sandbox-environment.md)
-and [sections.md](sections.md).
+and [sections.md](sections.md). The `integration_*` tables hold the
+connected external accounts and where each is enabled, but not their
+credentials, which are in the host's secret store; see
+[integrations.md](integrations.md).
 
 A chat entry that cannot be read back is skipped with a log line; it never
 stops a workspace from being restored.

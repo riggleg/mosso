@@ -20,7 +20,7 @@ and workspaces are created exactly as before.
 ## Use it
 
 - **Defaults.** In the sidebar footer, click **Change** next to *Sandbox*
-  (or *Model*). The *Settings for new workspaces* dialog has the default
+  (or *Model*). The *Settings* dialog has the default
   model, sandbox image and setup script. Changing them never affects
   existing workspaces. A [section](sections.md) can have its own image and
   setup script instead, used for workspaces created in it.

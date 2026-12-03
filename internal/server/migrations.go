@@ -58,6 +58,27 @@ var migrations = []string{
 	);
 	ALTER TABLE workspaces ADD COLUMN section_id INTEGER REFERENCES sections (id) ON DELETE SET NULL; -- NULL: unsectioned; changes when the workspace is moved
 	ALTER TABLE workspaces ADD COLUMN instructions TEXT NOT NULL DEFAULT ''; -- the agent instructions, fixed when the workspace is created`,
+	// 5: integrations: connected external accounts, and the sections and
+	// workspaces each is enabled for. Credentials are not in the database:
+	// they are in the host's secret store, named after the connection's ID.
+	`CREATE TABLE integration_connections (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused, so a new connection cannot pick up an old one's credential
+		provider   TEXT NOT NULL,                     -- the provider's ID
+		label      TEXT NOT NULL,                     -- the account, for the user
+		scopes     TEXT NOT NULL,                     -- JSON array: the most a grant can give
+		created_at TEXT NOT NULL
+	);
+	CREATE TABLE integration_grants (
+		connection_id INTEGER NOT NULL REFERENCES integration_connections (id) ON DELETE CASCADE,
+		section_id    INTEGER REFERENCES sections (id) ON DELETE CASCADE, -- the section the grant is for, or
+		workspace_id  TEXT REFERENCES workspaces (id) ON DELETE CASCADE,  -- the workspace: its override of the section's grant
+		enabled       INTEGER NOT NULL,                                   -- 0 only for a workspace that switches its section's grant off
+		scopes        TEXT NOT NULL,                                      -- JSON array, from the connection's scopes
+		updated_at    TEXT NOT NULL,
+		CHECK ((section_id IS NULL) <> (workspace_id IS NULL))
+	);
+	CREATE UNIQUE INDEX integration_grants_section ON integration_grants (connection_id, section_id) WHERE section_id IS NOT NULL;
+	CREATE UNIQUE INDEX integration_grants_workspace ON integration_grants (connection_id, workspace_id) WHERE workspace_id IS NOT NULL;`,
 }
 
 // migrate applies the migrations the database has not seen yet, each in
