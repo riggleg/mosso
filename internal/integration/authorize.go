@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // Grant is a section's or a workspace's setting for one connection.
@@ -86,6 +87,30 @@ type Authorization struct {
 	// hand and drop it: do not keep it, log it or send it to a sandbox.
 	// A later Authorize fails once access is switched off or revoked.
 	Credential Credential
+	// Resources are the resources the user selected for the connection,
+	// if its provider limits connections to those (Info.Resources). Check
+	// every resource an action touches with Resource.
+	Resources []Resource
+}
+
+// Resource returns the selected resource with the ID, if the user allowed
+// it for the kind of use: reading, or (write) changing. Otherwise it
+// returns an error wrapping ErrDenied that is safe to show the agent.
+// id is untrusted input; it is only ever compared.
+func (a *Authorization) Resource(id string, write bool) (Resource, error) {
+	for _, r := range a.Resources {
+		if r.ID != id {
+			continue
+		}
+		if write && r.Access != AccessWrite {
+			return Resource{}, fmt.Errorf("%w: %q is read-only for Mosso: the user selected it without write access", ErrDenied, r.Name)
+		}
+		if r.Access != AccessRead && r.Access != AccessWrite {
+			return Resource{}, fmt.Errorf("%w: %q has no usable access level", ErrDenied, r.Name)
+		}
+		return r, nil
+	}
+	return Resource{}, fmt.Errorf("%w: %q is not one of the resources the user selected for the %s connection %q in Mosso's Settings", ErrDenied, id, a.Connection.Provider, a.Connection.Label)
 }
 
 // Authorizer is the one way a provider's code gets a credential. Every
@@ -151,7 +176,12 @@ func Select(candidates []Candidate, req Request) (Candidate, error) {
 	case len(allowed) == 0:
 		return Candidate{}, fmt.Errorf("%w: this workspace's %s access does not include the scope %q", ErrDenied, req.Provider, req.Scope)
 	case len(allowed) > 1:
-		return Candidate{}, fmt.Errorf("%w: this workspace has several %s connections with the scope %q; name one", ErrDenied, req.Provider, req.Scope)
+		// Labels and IDs are not secrets, and the agent needs them to choose.
+		names := make([]string, len(allowed))
+		for i, c := range allowed {
+			names[i] = fmt.Sprintf("%d (%s)", c.Connection.ID, c.Connection.Label)
+		}
+		return Candidate{}, fmt.Errorf("%w: this workspace has several %s connections with the scope %q; name one: %s", ErrDenied, req.Provider, req.Scope, strings.Join(names, ", "))
 	}
 	return allowed[0], nil
 }

@@ -63,6 +63,14 @@ data in public issues. Contact the repository owner privately before disclosure.
   Provider code gets one only through the authorization interface, for a
   workspace and scope the user enabled; revoking a connection deletes it. See
   [docs/integrations.md](docs/integrations.md).
+- Google (Drive and Sheets): Mosso stores an OAuth refresh token as such a
+  credential and keeps access tokens in memory. Claude's Google tools run on
+  the Mosso server; every call is checked against the workspace that owns
+  the sandbox it came from and against the files the user selected for the
+  connection (read-only or read/write) before Google is asked. The token
+  itself can reach the account's whole Drive (`drive.readonly` or `drive`):
+  the per-file restriction is Mosso's, not Google's. See
+  [docs/google.md](docs/google.md).
 - If a credential is exposed, **revoke or rotate it immediately**. Removing it
   from a subsequent commit does not make the exposure safe.
 

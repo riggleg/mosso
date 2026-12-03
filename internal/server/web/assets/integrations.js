@@ -90,7 +90,61 @@ const Integrations = (() => {
     return { provider: p.id, fields, scopes: (p.scopes || []).map((s) => s.id).filter((id) => scopes.includes(id)) };
   }
 
-  return { provider, connectionName, scopeNames, describe, sectionRows, mode, inheritText, startScopes, change, connectBody };
+  // oauthStartBody is the body that starts connecting an account in the
+  // browser (a provider with oauth): the provider and the scopes ticked.
+  function oauthStartBody(p, scopes) {
+    return { provider: p.id, scopes: (p.scopes || []).map((s) => s.id).filter((id) => scopes.includes(id)) };
+  }
+
+  // oauthReturn reads what Mosso put in the page's address after the
+  // browser came back from a provider's sign-in: null if nothing, else
+  // {ok, message}, with the new connection's ID if one was made.
+  function oauthReturn(search) {
+    const q = new URLSearchParams(search || "");
+    if (q.has("integration_connected")) {
+      return { ok: true, message: `Connected ${q.get("integration_connected")}.`, connection: Number(q.get("integration_connection")) || 0 };
+    }
+    if (q.has("integration_error")) return { ok: false, message: q.get("integration_error") || "The account was not connected." };
+    return null;
+  }
+
+  // Resources: the files a connection is limited to, for providers with
+  // resources.
+  const noun = (p) => (p && p.resource_noun) || "resources";
+
+  function accessName(access) {
+    return access === "write" ? "Read and write" : "Read only";
+  }
+
+  // resourceSummary says how much of the account agents can reach.
+  function resourceSummary(p, resources) {
+    const n = (resources || []).length;
+    if (!n) return `No ${noun(p)} selected yet: agents cannot reach anything in this account.`;
+    const writable = resources.filter((r) => r.access === "write").length;
+    return `${n} selected, ${writable} of them read and write. Agents reach nothing else in this account.`;
+  }
+
+  // isLink says whether what was typed is a link to add, not a name to
+  // search for.
+  function isLink(text) {
+    return /^https?:\/\//i.test((text || "").trim());
+  }
+
+  // selectBody is the body that selects a resource by its link or ID.
+  function selectBody(ref, access) {
+    return { ref: (ref || "").trim(), access: access === "write" ? "write" : "read" };
+  }
+
+  // searchResults marks the results that are selected already.
+  function searchResults(results, resources) {
+    const selected = new Set((resources || []).map((r) => r.id));
+    return (results || []).map((r) => ({ ...r, selected: selected.has(r.id) }));
+  }
+
+  return {
+    provider, connectionName, scopeNames, describe, sectionRows, mode, inheritText, startScopes, change, connectBody,
+    oauthStartBody, oauthReturn, accessName, resourceSummary, isLink, selectBody, searchResults,
+  };
 })();
 
 if (typeof module !== "undefined") module.exports = Integrations;

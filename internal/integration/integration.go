@@ -1,5 +1,6 @@
 // Package integration is the framework external integrations (an issue
-// tracker, a chat service, ...) plug into. It has no provider of its own.
+// tracker, a chat service, ...) plug into. It has no provider of its own:
+// the first one is internal/google.
 //
 // The pieces:
 //
@@ -58,6 +59,18 @@ type Info struct {
 	Scopes []Scope `json:"scopes"`
 	// Fields are what Connect needs from the user.
 	Fields []Field `json:"fields"`
+	// OAuth says accounts are connected in the browser, not with Fields:
+	// the provider is an OAuthProvider.
+	OAuth bool `json:"oauth,omitempty"`
+	// Resources says a connection only reaches the resources the user
+	// selected for it: the provider is a ResourceProvider. ResourceNoun
+	// is what the UI calls them ("files").
+	Resources    bool   `json:"resources,omitempty"`
+	ResourceNoun string `json:"resource_noun,omitempty"`
+	// Unavailable says why accounts cannot be connected at the moment (for
+	// example: no OAuth client is configured), for the user; "" if they
+	// can.
+	Unavailable string `json:"unavailable,omitempty"`
 }
 
 // ConnectRequest is what the user entered to connect an account.
@@ -146,6 +159,12 @@ func (r *Registry) Register(p Provider) error {
 	case r.providers[info.ID] != nil:
 		return fmt.Errorf("integration provider %s is already registered", info.ID)
 	}
+	if _, ok := p.(OAuthProvider); info.OAuth && !ok {
+		return fmt.Errorf("integration provider %s says OAuth but is not an OAuthProvider", info.ID)
+	}
+	if _, ok := p.(ResourceProvider); info.Resources && !ok {
+		return fmt.Errorf("integration provider %s says Resources but is not a ResourceProvider", info.ID)
+	}
 	seen := map[string]bool{}
 	for _, s := range info.Scopes {
 		if !idPattern.MatchString(s.ID) || seen["scope "+s.ID] {
@@ -214,3 +233,90 @@ func intersect(a, b []string) []string {
 	}
 	return out
 }
+
+// OAuthProvider is implemented by providers whose accounts are connected
+// with an OAuth authorization-code flow in the browser instead of pasted
+// fields (Info.OAuth). Mosso's server owns the round trip: it makes the
+// state and the PKCE verifier, sends the browser to AuthURL, receives the
+// callback, and has the provider exchange the code. The provider never
+// sees the browser.
+type OAuthProvider interface {
+	Provider
+	// AuthURL is where the browser is sent to give consent.
+	AuthURL(req OAuthRequest) (string, error)
+	// Exchange trades the code of the callback for the account, as
+	// Connect returns one. An error is shown to the user: it must not
+	// contain the code or a credential.
+	Exchange(ctx context.Context, req OAuthRequest, code string) (Account, error)
+}
+
+// OAuthRequest is one browser round trip of an OAuthProvider.
+type OAuthRequest struct {
+	// State comes back with the callback; Mosso checks it.
+	State string
+	// RedirectURI is Mosso's callback, on the address the user's browser
+	// reaches Mosso at.
+	RedirectURI string
+	// Challenge is the PKCE code challenge (S256) for AuthURL; Verifier is
+	// its verifier, for Exchange.
+	Challenge string
+	Verifier  string
+	// Scopes are the scopes the user wants the connection to have, from
+	// Info.Scopes; never empty.
+	Scopes []string
+}
+
+// Resource access levels.
+const (
+	AccessRead  = "read"
+	AccessWrite = "write"
+)
+
+// Resource is one thing of a connected account (a file, a spreadsheet)
+// that the user selected for Mosso to use, and how. A connection of a
+// provider with Info.Resources reaches nothing else: see
+// Authorization.Resource.
+type Resource struct {
+	// ID identifies the resource to the service.
+	ID string `json:"id"`
+	// Name, Kind and URL describe it to the user and the agent. They are
+	// as the service gave them when the resource was selected.
+	Name string `json:"name"`
+	Kind string `json:"kind,omitempty"`
+	URL  string `json:"url,omitempty"`
+	// Access is AccessRead (read only) or AccessWrite (read and write).
+	Access string `json:"access,omitempty"`
+}
+
+// ResourceProvider is implemented by providers whose connections are
+// limited to resources the user selects (Info.Resources). Mosso's server
+// calls it, with the connection's credential, while the user manages the
+// selection in Settings; neither call is made for an agent.
+type ResourceProvider interface {
+	// LookupResource finds the resource a reference (an ID or a URL the
+	// user pasted) names.
+	LookupResource(ctx context.Context, cred Credential, ref string) (Resource, error)
+	// SearchResources returns some resources of the account that match the
+	// query, for the user to pick from; the most recent ones if it is
+	// empty.
+	SearchResources(ctx context.Context, cred Credential, query string) ([]Resource, error)
+}
+
+// ToolProvider is implemented by providers that give agents tools. The
+// tools are listed to the agent by the worker's MCP server
+// (internal/worker); a call runs here, on the Mosso host.
+type ToolProvider interface {
+	// Tools names the tools the provider runs.
+	Tools() []string
+	// CallTool runs one call for a workspace. workspace is the workspace
+	// whose sandbox the call arrived from, as Mosso established it; args
+	// are the agent's and untrusted. The result and the error go to the
+	// agent: neither may contain a credential.
+	CallTool(ctx context.Context, workspace, name string, args []byte) (any, error)
+}
+
+// ValidResourceID reports whether id can be a resource's ID: short,
+// without spaces, slashes or control characters.
+func ValidResourceID(id string) bool { return resourceID.MatchString(id) }
+
+var resourceID = regexp.MustCompile(`^[A-Za-z0-9._:~-]{1,256}$`)

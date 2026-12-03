@@ -623,3 +623,60 @@ func (st *store) setGrant(connection, sectionID int64, workspace string, g *inte
 		return err
 	})
 }
+
+// errNoResource is a resource that is not selected for a connection.
+var errNoResource = errors.New("no such resource")
+
+// resources returns the resources selected for a connection, by name.
+func (st *store) resources(connection int64) ([]integration.Resource, error) {
+	rows, err := st.db.Query(`SELECT resource_id, name, kind, url, access FROM integration_resources
+		WHERE connection_id = ? ORDER BY name COLLATE NOCASE, resource_id`, connection)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []integration.Resource{}
+	for rows.Next() {
+		var r integration.Resource
+		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.URL, &r.Access); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// setResource selects a resource for a connection, or replaces what is
+// saved of one already selected.
+func (st *store) setResource(connection int64, r integration.Resource) error {
+	_, err := st.db.Exec(`INSERT INTO integration_resources (connection_id, resource_id, name, kind, url, access, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (connection_id, resource_id) DO UPDATE SET name = excluded.name, kind = excluded.kind, url = excluded.url, access = excluded.access`,
+		connection, r.ID, r.Name, r.Kind, r.URL, r.Access, formatTime(time.Now()))
+	return err
+}
+
+// setResourceAccess changes the access of a selected resource, or returns
+// errNoResource.
+func (st *store) setResourceAccess(connection int64, id, access string) error {
+	res, err := st.db.Exec(`UPDATE integration_resources SET access = ? WHERE connection_id = ? AND resource_id = ?`, access, connection, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errNoResource
+	}
+	return nil
+}
+
+// deleteResource removes a resource from a connection's selection, or
+// returns errNoResource.
+func (st *store) deleteResource(connection int64, id string) error {
+	res, err := st.db.Exec(`DELETE FROM integration_resources WHERE connection_id = ? AND resource_id = ?`, connection, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errNoResource
+	}
+	return nil
+}

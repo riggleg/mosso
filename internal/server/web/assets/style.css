@@ -326,7 +326,19 @@ dialog h2 + h3 { margin-top: 0; }
 .connections li { display: flex; gap: 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
 .connections .conn-name { font-weight: 550; flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .connections .conn-scopes { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.connections button { flex: none; margin-left: auto; }
+.connections li { flex-wrap: wrap; }
+.connections button { flex: none; }
+.connections .conn-scopes + button { margin-left: auto; }
+.notice-text { font-size: 13px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-soft); }
+.resource-panel { flex-basis: 100%; margin: 4px 0 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
+.resource-panel p { margin: 0 0 6px; }
+.resources { list-style: none; margin: 0 0 6px; padding: 0; }
+.connections .resources li { border-bottom: none; padding: 3px 0; align-items: center; flex-wrap: nowrap; }
+.resources .res-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.resources.results { border-top: 1px dashed var(--border); padding-top: 4px; }
+.resources.results:empty { display: none; }
+.resource-search { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
+.resource-search input { flex: 1; min-width: 0; }
 .grant { padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
 .grant:last-child { border-bottom: none; }
 .grant-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; }

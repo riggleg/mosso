@@ -5,12 +5,12 @@ issue tracker, a chat service, ...) that you connect once in Settings and
 then allow particular sections or workspaces to use, with the scopes you
 choose.
 
-**No provider is implemented yet.** This is the framework a provider plugs
-into: the account connections, where credentials live, who may use what,
-and the one interface a provider gets a credential through. Until a provider
-is registered, Settings says there is nothing to connect, and nothing else
-in the UI changes. GitHub, Claude and Vercel are configured as before and do
-not use this framework.
+The first provider is **Google** (Drive files and Sheets):
+[google.md](google.md). This page is the framework a provider plugs into:
+the account connections, where credentials live, who may use what, the
+resources a connection is limited to, and the one interface a provider gets
+a credential through. GitHub, Claude and Vercel are configured as before and
+do not use this framework.
 
 ## The model
 
@@ -20,6 +20,7 @@ not use this framework.
 | **Connection** | One connected account of a provider. Its scopes are the most it can ever be used for, chosen when you connect it. You can connect several accounts of the same provider. |
 | **Credential** | The connection's secret (a token, say). Kept in the host's secret store, never in the database, an API response, a log or a sandbox. |
 | **Grant** | Enables a connection, with all or some of its scopes, for a **section** or for one **workspace**. |
+| **Resource** | For providers that have them (Google: files): one thing of the account that you selected for the connection, read-only or read/write. Such a connection reaches nothing else. |
 
 ### Who may use what
 
@@ -65,9 +66,15 @@ section's dialog, or choose *Off for this workspace* in the workspace's.
 
 - **Connect an account**: open Settings (**Manage** next to *Integrations*
   in the sidebar, or any **Change** button) and scroll to *Integrations*.
-  Expand *Connect <provider>*, fill in what it asks for, untick the scopes
-  the connection should never have, and click **Connect**. The provider
-  checks the credential before anything is saved.
+  Expand *Connect <provider>*, untick the scopes the connection should
+  never have, and either fill in what it asks for and click **Connect**, or,
+  for a provider you sign in to (Google), click **Sign in with …**: the
+  provider's own page asks for your consent and sends you back. The
+  provider checks the credential before anything is saved.
+- **Select what it may reach** (providers with resources): **Files** next
+  to the account. Search or paste a link, **Add**, and choose *Read only*
+  or *Read and write* for each. Nothing is reachable until something is
+  selected.
 - **Revoke an account**: **Revoke** next to it in the same place.
 - **Enable it for a section**: edit the section (**⋯** on its header),
   expand *Integrations*, tick the account and the scopes, and save. It also
@@ -175,9 +182,9 @@ Limitations:
   [SECURITY.md](../SECURITY.md)): whoever can reach it can connect, enable
   and revoke integrations, as they can do everything else. They cannot read
   a credential back through the API.
-- There is no OAuth redirect flow yet: a provider takes what the user pastes
-  (a token, an API key). A provider that needs a browser round trip will
-  need a callback route added to the framework.
+- A connection's resources are shared by every section and workspace it is
+  enabled for; grants choose scopes, not files. Connect the account twice
+  for two different selections.
 
 ## Writing a provider
 
@@ -206,6 +213,62 @@ type Provider interface {
 type Revoker interface {
 	Revoke(ctx context.Context, cred Credential) error
 }
+
+// Optional (Info.OAuth): accounts are connected by signing in on the
+// service's pages. Mosso makes the state and the PKCE verifier, sends the
+// browser to AuthURL, receives the callback and calls Exchange.
+type OAuthProvider interface {
+	Provider
+	AuthURL(req OAuthRequest) (string, error)
+	Exchange(ctx context.Context, req OAuthRequest, code string) (Account, error)
+}
+
+// Optional (Info.Resources): connections are limited to resources the user
+// selects in Settings. Mosso calls these, with the credential, only while
+// the user manages the selection.
+type ResourceProvider interface {
+	LookupResource(ctx context.Context, cred Credential, ref string) (Resource, error)
+	SearchResources(ctx context.Context, cred Credential, query string) ([]Resource, error)
+}
+
+// Optional: tools for agents. The worker lists them (internal/worker);
+// Mosso runs a call here, with the workspace it claimed the call from.
+type ToolProvider interface {
+	Tools() []string
+	CallTool(ctx context.Context, workspace, name string, args []byte) (any, error)
+}
+```
+
+### OAuth
+
+`POST /integrations/oauth/start` makes a random `state` and a PKCE verifier,
+remembers them in memory for 10 minutes (at most 20 sign-ins at a time), and
+returns the provider's consent URL. The redirect URI is
+`http://<the address the browser used>/integrations/oauth/callback`, which
+is loopback (the server refuses other hosts). `GET
+/integrations/oauth/callback` accepts a `state` once: an unknown, used or
+expired one connects nothing. The provider's `Exchange` returns the account
+exactly as `Connect` does, and it is checked and saved the same way; the
+browser is sent back to the UI with the outcome. A provider stores whatever
+it needs to keep access (a refresh token) as the credential, and keeps
+short-lived tokens in memory only.
+
+### Resources
+
+The selection is rows in the database (`integration_resources`), changed
+only by the user through the API below. `Authorize` returns it with the
+credential, read at that moment:
+
+```go
+auth, err := authorizer.Authorize(ctx, integration.Request{Workspace: ws, Provider: "google", Scope: "files:write"})
+if err != nil {
+	return err
+}
+res, err := auth.Resource(fileID, true) // true: the action changes it
+if err != nil {
+	return err // wraps integration.ErrDenied: not selected, or read-only
+}
+// Only now ask the service, about res.ID.
 ```
 
 Everything a provider does for a workspace afterwards goes through the
@@ -254,6 +317,9 @@ provider that skips it is a security bug:
   Resource identifiers in tool arguments are untrusted input: validate
   them, and do not let them select another account, tenant or API host.
   Prefer credentials that the service itself restricts to those resources.
+  A provider with `Info.Resources` gets the user's allow-list from
+  `Authorize` and checks each resource with `Authorization.Resource`
+  before asking the service anything.
 - Treat what the service returns as untrusted too: it reaches the agent's
   context, and may carry instructions written by someone else.
 - Never read the secret store or the database directly.
@@ -268,9 +334,14 @@ provider that skips it is a security bug:
   publishing) deserve the user's approval, as pushes to other branches get
   ([agent-github.md](agent-github.md#pushes-that-need-your-approval)).
 
-How an agent reaches a provider's actions (for example more tools on Mosso's
-MCP server, see [agent-github.md](agent-github.md)) is up to the first
-provider; the framework does not define it yet.
+An agent reaches a provider's actions as tools on Mosso's MCP server, like
+the GitHub tools ([agent-github.md](agent-github.md)): the tool's name and
+input schema are added to the worker's list (`internal/worker`, for example
+`tools_google.go`; bump `worker.Version` so sandboxes get the new worker),
+and the provider implements `ToolProvider`. The server routes a call to the
+provider with the ID of the workspace it claimed the call from (`runTool`).
+The tools are listed in every workspace; one whose workspace has no access
+is refused by `Authorize` with a message for the agent.
 
 Every call to `Authorize` is logged with the workspace, provider, scope and
 outcome (never the credential).
@@ -282,9 +353,11 @@ credentials. No response contains a credential.
 
 | Method & path | Description |
 | --- | --- |
-| `GET /integrations` | `{"providers": [{"id", "name", "description", "scopes": [{"id", "name", "description"}], "fields": [{"id", "label", "help", "secret"}]}], "connections": [{"id", "provider", "label", "scopes", "created_at"}], "storage": "…", "storage_error": "…"}`; `storage_error` is empty unless credentials cannot be stored (no encryption key). |
+| `GET /integrations` | `{"providers": [{"id", "name", "description", "scopes": [{"id", "name", "description"}], "fields": [{"id", "label", "help", "secret"}], "oauth", "resources", "resource_noun", "unavailable"}], "connections": [{"id", "provider", "label", "scopes", "created_at"}], "storage": "…", "storage_error": "…"}`; `storage_error` is empty unless credentials cannot be stored (no encryption key). |
 | `POST /integrations/connections` | Body: `{"provider": "tracker", "fields": {"token": "…"}, "scopes": ["issues:read"]}`; `scopes` defaults to all of the provider's. `201` with the connection. `400` unknown provider or scope, no scopes, or the provider refused what was entered; `500` if the credential could not be stored (nothing is connected then); `503` if there is nowhere to store it encrypted (the provider is not asked). |
 | `DELETE /integrations/connections/{id}` | Revokes. `200` with `{"revoked": true}` and, if the service did not confirm, a `"warning"`. `404` unknown connection; `500` if the credential could not be deleted (nothing changes then). |
+| `POST /integrations/oauth/start`, `GET /integrations/oauth/callback` | Connecting an account of an OAuth provider in the browser; see [google.md](google.md#api). |
+| `GET`, `POST /integrations/connections/{id}/resources`, `GET …/resources/search`, `PATCH`, `DELETE …/resources/{resource}` | The resources selected for a connection; see [google.md](google.md#api). `400` for a provider without resources. |
 | `GET /sections/{id}/integrations` | `{"integrations": [{"connection", "section": grant or null, "access"}]}`, one per connection. A grant is `{"enabled", "scopes"}`; `access` is `{"enabled", "scopes", "source"}` with source `section` or `none`. |
 | `POST /sections/{id}/integrations/{connection}` | Body: `{"enabled": true, "scopes": ["issues:read"]}` or `{"enabled": false}`. `200` with the section's integrations. `400` if a scope is not one of the connection's, or enabled without scopes. |
 | `GET /workspaces/{name}/integrations` | `{"section_id", "integrations": [{"connection", "section": grant or null, "workspace": grant or null, "access"}]}`; source is `workspace`, `section` or `none`. |
@@ -293,7 +366,7 @@ credentials. No response contains a credential.
 
 ## Storage
 
-Migrations 5 and 6 add two tables (see [history.md](history.md#schema)):
+Migrations 5 to 7 add three tables (see [history.md](history.md#schema)):
 
 - `integration_connections`: `id` (`AUTOINCREMENT`, so never reused),
   `provider`, `label`, `scopes` (JSON array), `created_at`, and
@@ -332,8 +405,10 @@ Migrations 5 and 6 add two tables (see [history.md](history.md#schema)):
   (`TestCredentialsOfTwoDatabasesDoNotCollide`); no key
   (`TestNoPlaintextFallback`) and the wrong key
   (`TestUnreadableCredentialIsRefused`).
+- OAuth, resources and the Google provider: see
+  [google.md](google.md#tests).
 - `node --test internal/server/webtest/integrations.test.js`: what the
   dialogs show and send.
-- To look at the UI with a fake provider and sample connections:
+- To look at the UI with a fake provider, a fake Google and sample connections:
   `MOSSO_FAKE_ADDR=127.0.0.1:8099 MOSSO_FAKE_SCENARIO=integrations go test
   ./internal/server -run TestServeFakeForBrowser -timeout 1h`.

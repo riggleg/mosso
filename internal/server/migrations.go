@@ -85,6 +85,20 @@ var migrations = []string{
 	// from before has none, and so no credential that can be found.
 	`ALTER TABLE integration_connections ADD COLUMN secret_id TEXT NOT NULL DEFAULT ''; -- 32 hex digits, random; names the credential in the secret store
 	CREATE UNIQUE INDEX integration_connections_secret ON integration_connections (secret_id) WHERE secret_id <> '';`,
+	// 7: the resources (files, spreadsheets) the user selected for a
+	// connection, and whether each may be changed. A connection of a
+	// provider that limits connections to selected resources reaches
+	// nothing else.
+	`CREATE TABLE integration_resources (
+		connection_id INTEGER NOT NULL REFERENCES integration_connections (id) ON DELETE CASCADE,
+		resource_id   TEXT NOT NULL,                                       -- the service's ID of the resource
+		name          TEXT NOT NULL,                                       -- as the service named it when it was selected
+		kind          TEXT NOT NULL DEFAULT '',
+		url           TEXT NOT NULL DEFAULT '',
+		access        TEXT NOT NULL CHECK (access IN ('read', 'write')),   -- read only, or read and write
+		added_at      TEXT NOT NULL,
+		PRIMARY KEY (connection_id, resource_id)
+	);`,
 }
 
 // migrate applies the migrations the database has not seen yet, each in

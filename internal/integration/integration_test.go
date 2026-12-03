@@ -408,3 +408,67 @@ func writeFile(t *testing.T, content string) string {
 	}
 	return p
 }
+
+// TestRegistryChecksOptionalInterfaces: a provider that says it connects
+// with OAuth, or limits connections to selected resources, must be able to.
+func TestRegistryChecksOptionalInterfaces(t *testing.T) {
+	info := Info{ID: "drive", Name: "Drive", Scopes: []Scope{{ID: "files:read", Name: "Read"}}}
+	for _, bad := range []Info{
+		{ID: info.ID, Name: info.Name, Scopes: info.Scopes, OAuth: true},
+		{ID: info.ID, Name: info.Name, Scopes: info.Scopes, Resources: true},
+	} {
+		var r Registry
+		if err := r.Register(testProvider{bad}); err == nil {
+			t.Fatalf("registered %+v, which is neither an OAuthProvider nor a ResourceProvider", bad)
+		}
+	}
+}
+
+// TestAuthorizationResource: only the resources selected for the
+// connection pass, and only those marked read/write for writing.
+func TestAuthorizationResource(t *testing.T) {
+	a := &Authorization{
+		Connection: Connection{ID: 3, Provider: "drive", Label: "ada@example.com"},
+		Resources: []Resource{
+			{ID: "sheet-1", Name: "Budget", Access: AccessRead},
+			{ID: "sheet-2", Name: "Plan", Access: AccessWrite},
+			{ID: "sheet-3", Name: "Odd", Access: "admin"},
+		},
+	}
+	for _, c := range []struct {
+		id    string
+		write bool
+		ok    bool
+	}{
+		{"sheet-1", false, true}, {"sheet-1", true, false},
+		{"sheet-2", false, true}, {"sheet-2", true, true},
+		{"sheet-3", false, false}, {"sheet-3", true, false},
+		{"sheet-4", false, false}, {"", false, false}, {"SHEET-1", false, false}, {"sheet-1 ", false, false},
+	} {
+		r, err := a.Resource(c.id, c.write)
+		if (err == nil) != c.ok || (err != nil && !errors.Is(err, ErrDenied)) || (err == nil && r.ID != c.id) {
+			t.Errorf("Resource(%q, write=%t) = %+v, %v; want ok=%t", c.id, c.write, r, err, c.ok)
+		}
+	}
+	if _, err := (&Authorization{}).Resource("sheet-1", false); !errors.Is(err, ErrDenied) {
+		t.Fatalf("a connection with nothing selected: %v", err)
+	}
+	for id, want := range map[string]bool{"1AbC_d-9": true, "": false, "a/b": false, "a b": false, "a\nb": false, strings.Repeat("a", 257): false} {
+		if ValidResourceID(id) != want {
+			t.Errorf("ValidResourceID(%q) = %t", id, !want)
+		}
+	}
+}
+
+// TestSelectNamesTheChoices: with several connections the refusal says
+// which, so the agent can name one.
+func TestSelectNamesTheChoices(t *testing.T) {
+	on := Access{Enabled: true, Scopes: []string{"files:read"}}
+	_, err := Select([]Candidate{
+		{Connection: Connection{ID: 3, Label: "ada@example.com"}, Access: on},
+		{Connection: Connection{ID: 5, Label: "work@example.com"}, Access: on},
+	}, Request{Provider: "drive", Scope: "files:read"})
+	if !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "3 (ada@example.com), 5 (work@example.com)") {
+		t.Fatalf("err = %v", err)
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/riggleg/mosso/internal/integration"
+	"github.com/riggleg/mosso/internal/worker"
 )
 
 // Integrations: external accounts connected in Settings, enabled per
@@ -37,7 +38,21 @@ const (
 // RegisterProvider makes an integration provider available: its accounts
 // can then be connected in Settings. Call it before serving requests.
 func (s *Server) RegisterProvider(p integration.Provider) error {
-	return s.providers.Register(p)
+	if err := s.providers.Register(p); err != nil {
+		return err
+	}
+	if tp, ok := p.(integration.ToolProvider); ok {
+		if s.toolProviders == nil {
+			s.toolProviders = map[string]integration.ToolProvider{}
+		}
+		for _, name := range tp.Tools() {
+			if _, known := worker.FindTool(name); !known || s.toolProviders[name] != nil {
+				return fmt.Errorf("integration provider %s: the tool %q is not one the worker lists, or another provider runs it", p.Info().ID, name)
+			}
+			s.toolProviders[name] = tp
+		}
+	}
+	return nil
 }
 
 // The server is the integration.Authorizer providers are given.
@@ -108,6 +123,12 @@ func (s *Server) authorize(ctx context.Context, req integration.Request) (*integ
 	}
 	s.mu.Lock()
 	secretID, err := st.connectionSecret(chosen.Connection.ID)
+	var resources []integration.Resource
+	if err == nil {
+		// Read every time, like the grants: unselecting a file applies to
+		// the next call.
+		resources, err = st.resources(chosen.Connection.ID)
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("read the %s connection: %w", req.Provider, err)
@@ -126,7 +147,7 @@ func (s *Server) authorize(ctx context.Context, req integration.Request) (*integ
 	case err != nil:
 		return nil, fmt.Errorf("read the %s credential: %w", req.Provider, err)
 	}
-	return &integration.Authorization{Connection: chosen.Connection, Scopes: chosen.Access.Scopes, Credential: cred}, nil
+	return &integration.Authorization{Connection: chosen.Connection, Scopes: chosen.Access.Scopes, Credential: cred, Resources: resources}, nil
 }
 
 // candidatesLocked returns a provider's connections ("" for every
@@ -198,6 +219,8 @@ func writeIntegrationError(w http.ResponseWriter, op string, err error) {
 	switch {
 	case errors.Is(err, errNoConnection):
 		writeError(w, http.StatusNotFound, "unknown connection")
+	case errors.Is(err, errNoResource):
+		writeError(w, http.StatusNotFound, "that resource is not selected for the connection")
 	case errors.Is(err, errNoSection):
 		writeError(w, http.StatusNotFound, "unknown section")
 	default:
@@ -287,15 +310,38 @@ func (s *Server) connectIntegration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if info.OAuth {
+		writeError(w, http.StatusBadRequest, info.Name+" accounts are connected in the browser: use POST /integrations/oauth/start")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
 	defer cancel()
 	account, err := p.Connect(ctx, integration.ConnectRequest{Fields: fields, Scopes: scopes})
+	conn, cerr := s.finishConnect(r.Context(), st, secretStore, info, scopes, secrets, account, err)
+	if cerr != nil {
+		writeError(w, cerr.status, cerr.msg)
+		return
+	}
+	writeJSON(w, http.StatusCreated, conn)
+}
+
+// connectError is why an account was not connected: an HTTP status and a
+// message for the user, without secrets.
+type connectError struct {
+	status int
+	msg    string
+}
+
+// finishConnect checks the account a provider returned (from Connect, or
+// from an OAuth exchange) and saves the connection and its credential.
+// secrets are what the user entered that must not be repeated; err is the
+// provider's error, if it failed.
+func (s *Server) finishConnect(ctx context.Context, st *store, secretStore integration.SecretStore, info integration.Info, scopes, secrets []string, account integration.Account, err error) (integration.Connection, *connectError) {
 	secrets = append(secrets, account.Credential.Reveal())
 	if err != nil {
 		// The provider's message is for the user, but make sure it does
 		// not repeat a secret they entered.
-		writeError(w, http.StatusBadRequest, "could not connect: "+redact(err.Error(), secrets))
-		return
+		return integration.Connection{}, &connectError{http.StatusBadRequest, "could not connect: " + redact(err.Error(), secrets)}
 	}
 	label := strings.TrimSpace(account.Label)
 	switch {
@@ -308,30 +354,27 @@ func (s *Server) connectIntegration(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("integration %s: connect: %v", info.ID, err)
-		writeError(w, http.StatusBadGateway, "the "+info.Name+" integration failed: "+err.Error())
-		return
+		return integration.Connection{}, &connectError{http.StatusBadGateway, "the " + info.Name + " integration failed: " + err.Error()}
 	}
 	if account.Scopes != nil {
 		// What the credential really has, of what was asked for.
 		if scopes = intersection(scopes, account.Scopes); len(scopes) == 0 {
-			writeError(w, http.StatusBadRequest, "could not connect: the account has none of the scopes asked for")
-			return
+			return integration.Connection{}, &connectError{http.StatusBadRequest, "could not connect: the account has none of the scopes asked for"}
 		}
 	}
 
-	conn, err := s.saveConnection(r.Context(), st, secretStore, integration.Connection{Provider: info.ID, Label: label, Scopes: scopes}, account.Credential)
+	conn, err := s.saveConnection(ctx, st, secretStore, integration.Connection{Provider: info.ID, Label: label, Scopes: scopes}, account.Credential)
 	var stored *credentialError
 	if errors.As(err, &stored) {
 		log.Printf("integration %s: store the credential: %v", info.ID, redact(err.Error(), secrets))
-		writeError(w, http.StatusInternalServerError, "the credential could not be stored in "+secretStore.Describe()+", so the account was not connected: "+redact(err.Error(), secrets))
-		return
+		return conn, &connectError{http.StatusInternalServerError, "the credential could not be stored in " + secretStore.Describe() + ", so the account was not connected: " + redact(err.Error(), secrets)}
 	}
 	if err != nil {
-		writeIntegrationError(w, "save the connection", err)
-		return
+		log.Printf("save the connection: %v", err)
+		return conn, &connectError{http.StatusInternalServerError, "save the connection: " + err.Error()}
 	}
 	log.Printf("integration %s: connected %q as connection %d (scopes: %s)", info.ID, conn.Label, conn.ID, strings.Join(conn.Scopes, ", "))
-	writeJSON(w, http.StatusCreated, conn)
+	return conn, nil
 }
 
 // credentialError is a failure of the secret store, as opposed to the

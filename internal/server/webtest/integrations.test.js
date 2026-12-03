@@ -103,3 +103,59 @@ test("connecting sends the provider's fields and the scopes ticked, in the provi
   });
   assert.deepStrictEqual(Integrations.connectBody(tracker, {}, []), { provider: "tracker", fields: { site: "", token: "" }, scopes: [] });
 });
+
+const google = {
+  id: "google",
+  name: "Google",
+  oauth: true,
+  resources: true,
+  resource_noun: "files",
+  scopes: [
+    { id: "files:read", name: "Read selected files" },
+    { id: "files:write", name: "Change selected files" },
+  ],
+  fields: [],
+};
+
+test("an OAuth provider is started with the scopes ticked, in the provider's order", () => {
+  assert.deepStrictEqual(Integrations.oauthStartBody(google, ["files:write", "files:read", "admin"]), { provider: "google", scopes: ["files:read", "files:write"] });
+  assert.deepStrictEqual(Integrations.oauthStartBody(google, []), { provider: "google", scopes: [] });
+});
+
+test("coming back from a sign-in says what happened", () => {
+  assert.strictEqual(Integrations.oauthReturn(""), null);
+  assert.strictEqual(Integrations.oauthReturn("?workspace=mosso-1"), null);
+  assert.deepStrictEqual(Integrations.oauthReturn("?integration_connected=Google+%C2%B7+ada%40example.com&integration_connection=4"), { ok: true, message: "Connected Google · ada@example.com.", connection: 4 });
+  assert.strictEqual(Integrations.oauthReturn("?integration_connected=x&integration_connection=nope").connection, 0);
+  assert.deepStrictEqual(Integrations.oauthReturn("?integration_error=Google+did+not+give+Mosso+access"), { ok: false, message: "Google did not give Mosso access" });
+  assert.strictEqual(Integrations.oauthReturn("?integration_error=").ok, false);
+});
+
+test("a connection's files are summarised, and nothing selected means nothing reachable", () => {
+  assert.match(Integrations.resourceSummary(google, []), /No files selected yet: agents cannot reach anything/);
+  assert.match(Integrations.resourceSummary({}, undefined), /No resources selected yet/);
+  const files = [
+    { id: "a", name: "Budget", access: "write" },
+    { id: "b", name: "Roadmap", access: "read" },
+  ];
+  assert.match(Integrations.resourceSummary(google, files), /^2 selected, 1 of them read and write\. Agents reach nothing else/);
+  assert.strictEqual(Integrations.accessName("read"), "Read only");
+  assert.strictEqual(Integrations.accessName("write"), "Read and write");
+  assert.strictEqual(Integrations.accessName(undefined), "Read only");
+});
+
+test("a link is added, anything else is searched for; a file is read-only unless write is chosen", () => {
+  assert.strictEqual(Integrations.isLink(" https://docs.google.com/spreadsheets/d/abc/edit "), true);
+  assert.strictEqual(Integrations.isLink("budget 2026"), false);
+  assert.strictEqual(Integrations.isLink(""), false);
+  assert.deepStrictEqual(Integrations.selectBody("  https://docs.google.com/d/abc ", "read"), { ref: "https://docs.google.com/d/abc", access: "read" });
+  assert.deepStrictEqual(Integrations.selectBody("abc", "write"), { ref: "abc", access: "write" });
+  assert.deepStrictEqual(Integrations.selectBody("abc", "admin"), { ref: "abc", access: "read" });
+  assert.deepStrictEqual(Integrations.selectBody("abc"), { ref: "abc", access: "read" });
+});
+
+test("search results say which files are selected already", () => {
+  const out = Integrations.searchResults([{ id: "a", name: "Budget" }, { id: "c", name: "Plan" }], [{ id: "a", name: "Budget", access: "read" }]);
+  assert.deepStrictEqual(out.map((r) => [r.id, r.selected]), [["a", true], ["c", false]]);
+  assert.deepStrictEqual(Integrations.searchResults(undefined, undefined), []);
+});
