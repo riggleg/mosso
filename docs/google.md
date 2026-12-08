@@ -43,19 +43,36 @@ project. Once:
    It must be the address you open Mosso at, exactly: if you use
    `http://localhost:8080` or another port (`MOSSO_LISTEN`), register that
    instead (or both).
-5. Start Mosso with the client's ID and secret:
+5. Enter the client's ID and secret in Mosso: Settings → *Integrations* →
+   *Connect Google* → *OAuth client*, then **Save OAuth client**. Signing in
+   works at once, without a restart. Mosso keeps the client in its secret
+   store (macOS Keychain, or encrypted files elsewhere; see
+   [integrations.md](integrations.md#where-credentials-are-kept)), so it
+   survives restarts. The secret is never shown again: leave the field
+   empty to keep it when saving, or enter a new one to replace it.
+   **Remove** forgets the client.
+
+   On Linux, storing credentials needs the encryption key
+   (`MOSSO_SECRETS_KEY`, see
+   [integrations.md](integrations.md#the-encryption-key-linux)).
+
+   For a headless deployment, set the client in the environment instead:
 
    ```sh
    export MOSSO_GOOGLE_CLIENT_ID=…apps.googleusercontent.com
    export MOSSO_GOOGLE_CLIENT_SECRET=…        # from your secrets manager, not a file in the repository
    ```
 
-   On Linux, integrations also need the credential encryption key
-   (`MOSSO_SECRETS_KEY`, see
-   [integrations.md](integrations.md#the-encryption-key-linux)).
+   If either variable is set, the environment **takes precedence**: a
+   client saved in Settings is ignored, and Settings shows the client but
+   cannot change it. Set both.
 
-Without the two variables Google is still listed in Settings, with a note
-saying what to set, and nothing can be connected.
+Without a client Google is still listed in Settings, with a note saying
+what to set up, and nothing can be connected.
+
+If you change to the client of another Google Cloud project, connected
+accounts must sign in again (*Connect Google*, same account): Google
+only renews a refresh token with the client it was given to.
 
 > While the consent screen's publishing status is **Testing**, Google
 > expires refresh tokens after 7 days: the connection then stops working
@@ -223,8 +240,10 @@ write access rare.
 - **Access tokens**: made from the refresh token when a call needs one, kept
   in the Mosso process's memory only, reused until a minute before they
   expire, and remade when Google refuses one. A restart just makes new ones.
-- **OAuth client secret**: from the environment; sent only to Google's token
-  endpoint.
+- **OAuth client secret**: from the environment, or entered in Settings
+  and kept in the host's secret store like the refresh tokens (never in
+  the database). Sent only to Google's token endpoint; the API only says
+  whether there is one, and logs name the client ID at most.
 - The sign-in uses the authorization-code flow with PKCE and a random,
   single-use `state` that expires after 10 minutes, so a callback that this
   Mosso did not start connects nothing. The callback is on Mosso's loopback
@@ -256,7 +275,9 @@ shared with it that agents should work on.
 
 | Message | Cause and fix |
 | --- | --- |
-| *Google is not set up…* | Start Mosso with `MOSSO_GOOGLE_CLIENT_ID` and `MOSSO_GOOGLE_CLIENT_SECRET`. |
+| *Google is not set up…* | Enter the OAuth client in Settings → *Integrations* → *Connect Google*, or start Mosso with `MOSSO_GOOGLE_CLIENT_ID` and `MOSSO_GOOGLE_CLIENT_SECRET`. |
+| *… configured with MOSSO_GOOGLE_CLIENT_ID and MOSSO_GOOGLE_CLIENT_SECRET, which take precedence* | Change the variables, or unset them and restart Mosso to configure the client in Settings. |
+| *the client ID must be … ending in .apps.googleusercontent.com* | Paste the client ID, not the secret, into *Client ID*. |
 | Google shows `redirect_uri_mismatch` | Register the exact address you open Mosso at, plus `/integrations/oauth/callback`, on the OAuth client. |
 | *That sign-in was not started from this Mosso, or it took too long* | The sign-in took more than 10 minutes, Mosso restarted meanwhile, or the page was reloaded. Start again from Settings. |
 | *Google did not return a refresh token* | Remove Mosso under your Google account's third-party access and connect again. |
@@ -274,6 +295,7 @@ In addition to [integrations.md](integrations.md#api):
 
 | Method & path | Description |
 | --- | --- |
+| `PUT`, `DELETE /integrations/providers/google/oauth-client` | Saves or removes the OAuth client entered in Settings; see [integrations.md](integrations.md#api). |
 | `POST /integrations/oauth/start` | Body `{"provider": "google", "scopes": ["files:read"]}`. `200` with `{"url", "redirect_uri"}`: send the browser to `url`. `503` if Google is not set up or credentials cannot be stored. |
 | `GET /integrations/oauth/callback` | Where Google sends the browser back (`state`, `code` or `error`). Connects the account, or renews its connection if it has one, and redirects to `/?integration_connected=…&integration_connection=<id>` or `/?integration_error=…`. |
 | `GET /integrations/connections/{id}/resources` | `{"resources": [{"id", "name", "kind", "url", "access"}]}`: the selected files. |
@@ -290,8 +312,10 @@ In addition to [integrations.md](integrations.md#api):
   workspace was given are reached and only read/write ones changed, with
   Google asked nothing otherwise** (`TestOnlySelectedFiles`), **that values
   are always sent RAW and nothing asks for evaluation**
-  (`TestFormulasAreNeverEvaluated`), the Drive and Sheets tools, and
-  selecting by link (`TestSelectingFiles`). They run against
+  (`TestFormulasAreNeverEvaluated`), the Drive and Sheets tools,
+  selecting by link (`TestSelectingFiles`), and an OAuth client from
+  Settings, checked, used at once, removed, and overridden by the
+  environment (`TestOAuthClientFromSettings`). They run against
   `internal/google/googletest`, a fake Google; no test talks to Google.
 - `go test ./internal/server -run 'Google|OAuth|Resources|Files|Revoking|SigningIn'`:
   the browser round trip and its state (`TestGoogleOAuth`), the selection
@@ -304,6 +328,12 @@ In addition to [integrations.md](integrations.md#api):
   back by itself** (`TestRevokingFilePermissions`), signing in again
   (`TestSigningInAgainRenewsTheConnection`) and grants from before
   (`TestGrantResourcesMigration`).
+- `go test ./internal/server -run OAuthClient`: the OAuth client entered
+  in Settings, used without a restart, kept in the secret store and loaded
+  again on the next start, never returned or logged
+  (`TestOAuthClientInSettings`); the environment's taking precedence
+  (`TestOAuthClientFromEnvTakesPrecedence`); nothing saved without an
+  encryption key (`TestOAuthClientNeedsStorage`).
 - `go test ./internal/integration -run 'GrantResources|AuthorizationResource'`:
   the rules themselves.
 - `node --test internal/server/webtest/integrations.test.js`: the UI's

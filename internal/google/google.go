@@ -55,7 +55,8 @@ const (
 )
 
 // Config is the OAuth client and where Google is; the URLs are only set in
-// tests.
+// tests. A client in Config (from the environment) takes precedence over
+// one entered in Settings (SetOAuthClient).
 type Config struct {
 	ClientID     string
 	ClientSecret string
@@ -71,7 +72,7 @@ type Config struct {
 }
 
 // ConfigFromEnv reads the OAuth client from the environment. Without one
-// the provider is still listed, and says what to set.
+// the provider is still listed, and its client can be entered in Settings.
 func ConfigFromEnv() Config {
 	return Config{ClientID: strings.TrimSpace(os.Getenv(EnvClientID)), ClientSecret: strings.TrimSpace(os.Getenv(EnvClientSecret))}
 }
@@ -80,6 +81,14 @@ func ConfigFromEnv() Config {
 type Provider struct {
 	cfg  Config
 	auth integration.Authorizer
+
+	// fromEnv says cfg has an OAuth client (or half of one), from the
+	// environment: it is used, and client never is.
+	fromEnv bool
+	// client is the OAuth client entered in Settings; guarded by
+	// clientMu.
+	clientMu sync.RWMutex
+	client   integration.OAuthClient
 
 	// tokens are access tokens made from connections' refresh tokens, by
 	// the hash of the refresh token. They are never stored or sent
@@ -99,6 +108,8 @@ var (
 	_ integration.ResourceProvider = (*Provider)(nil)
 	_ integration.ToolProvider     = (*Provider)(nil)
 	_ integration.Revoker          = (*Provider)(nil)
+
+	_ integration.OAuthClientConfigurer = (*Provider)(nil)
 )
 
 // New returns the provider. auth is what its tools get credentials
@@ -118,7 +129,66 @@ func New(auth integration.Authorizer, cfg Config) *Provider {
 	if cfg.HTTP == nil {
 		cfg.HTTP = &http.Client{Timeout: 60 * time.Second}
 	}
-	return &Provider{cfg: cfg, auth: auth, tokens: map[[sha256.Size]byte]accessToken{}}
+	return &Provider{cfg: cfg, auth: auth, fromEnv: cfg.ClientID != "" || cfg.ClientSecret != "", tokens: map[[sha256.Size]byte]accessToken{}}
+}
+
+// oauthClient returns the OAuth client to use: the environment's if it
+// configures one, else the one entered in Settings. Either may be empty.
+func (p *Provider) oauthClient() (id, secret string) {
+	if p.fromEnv {
+		return p.cfg.ClientID, p.cfg.ClientSecret
+	}
+	p.clientMu.RLock()
+	defer p.clientMu.RUnlock()
+	return p.client.ID, p.client.Secret.Reveal()
+}
+
+// notSetUp says what to configure, if the OAuth client is incomplete.
+func (p *Provider) notSetUp() string {
+	if p.fromEnv {
+		return "Google is not set up: " + EnvClientID + " and " + EnvClientSecret + " must both be set (see docs/google.md)."
+	}
+	return "Google is not set up: create an OAuth client in the Google Cloud console and enter its client ID and secret in Settings → Integrations → Google, or start Mosso with " + EnvClientID + " and " + EnvClientSecret + " (see docs/google.md)."
+}
+
+// clientIDSuffix ends every Google OAuth client ID.
+const clientIDSuffix = ".apps.googleusercontent.com"
+
+// CheckOAuthClient implements integration.OAuthClientConfigurer. Its
+// errors never contain the secret.
+func (p *Provider) CheckOAuthClient(c integration.OAuthClient) error {
+	secret := c.Secret.Reveal()
+	switch {
+	case p.fromEnv:
+		return errors.New("Google's OAuth client is configured with " + EnvClientID + " and " + EnvClientSecret + ", which take precedence: change those, or unset them and restart Mosso to configure it here")
+	case c.ID == "" || secret == "":
+		return errors.New("enter both the client ID and the client secret")
+	case len(c.ID) > 256 || !strings.HasSuffix(c.ID, clientIDSuffix) || !printable(c.ID):
+		return errors.New("the client ID must be the OAuth client's ID from the Google Cloud console, ending in " + clientIDSuffix)
+	case len(secret) > 256 || !printable(secret):
+		return errors.New("the client secret must be the OAuth client's secret from the Google Cloud console, without spaces")
+	}
+	return nil
+}
+
+// printable reports whether s is only printable ASCII without spaces, as
+// Google's client IDs and secrets are.
+func printable(s string) bool {
+	for _, r := range s {
+		if r <= ' ' || r > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+// SetOAuthClient implements integration.OAuthClientConfigurer. Sign-ins
+// and token renewals use the client from the next request on. A client
+// from the environment stays in use.
+func (p *Provider) SetOAuthClient(c integration.OAuthClient) {
+	p.clientMu.Lock()
+	p.client = c
+	p.clientMu.Unlock()
 }
 
 // Info implements integration.Provider.
@@ -137,8 +207,17 @@ func (p *Provider) Info() integration.Info {
 		// independent. Signing in again renews the connection instead.
 		OneConnectionPerAccount: true,
 	}
-	if p.cfg.ClientID == "" || p.cfg.ClientSecret == "" {
-		info.Unavailable = "Google is not set up: create an OAuth client in the Google Cloud console and start Mosso with " + EnvClientID + " and " + EnvClientSecret + " (see docs/google.md)."
+	id, secret := p.oauthClient()
+	client := &integration.OAuthClientInfo{ClientID: id, SecretSet: secret != "", EnvClientID: EnvClientID, EnvClientSecret: EnvClientSecret}
+	switch {
+	case p.fromEnv:
+		client.Source = integration.OAuthClientFromEnv
+	case id != "":
+		client.Source = integration.OAuthClientFromSettings
+	}
+	info.OAuthClient = client
+	if id == "" || secret == "" {
+		info.Unavailable = p.notSetUp()
 	}
 	return info
 }
@@ -159,11 +238,12 @@ func googleScope(scopes []string) string {
 
 // AuthURL implements integration.OAuthProvider.
 func (p *Provider) AuthURL(req integration.OAuthRequest) (string, error) {
-	if msg := p.Info().Unavailable; msg != "" {
-		return "", errors.New(msg)
+	id, secret := p.oauthClient()
+	if id == "" || secret == "" {
+		return "", errors.New(p.notSetUp())
 	}
 	q := url.Values{
-		"client_id":     {p.cfg.ClientID},
+		"client_id":     {id},
 		"redirect_uri":  {req.RedirectURI},
 		"response_type": {"code"},
 		"scope":         {googleScope(req.Scopes)},

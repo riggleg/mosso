@@ -42,9 +42,13 @@ var errReconnect = errors.New("Google no longer accepts this connection (the acc
 // token asks Google's token endpoint for tokens, with the OAuth client.
 // Its errors never contain a token, a code or the client secret.
 func (p *Provider) token(ctx context.Context, form url.Values) (tokenResponse, error) {
-	form.Set("client_id", p.cfg.ClientID)
-	form.Set("client_secret", p.cfg.ClientSecret)
 	var tok tokenResponse
+	id, secret := p.oauthClient()
+	if id == "" || secret == "" {
+		return tok, errors.New(p.notSetUp())
+	}
+	form.Set("client_id", id)
+	form.Set("client_secret", secret)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return tok, errors.New("Mosso could not ask Google for a token")

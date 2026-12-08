@@ -563,14 +563,67 @@ function oauthProviderForm(p) {
       button.disabled = false;
     }
   });
+  // Open while the provider cannot be used, so what to set up shows.
+  const client = oauthClientForm(p);
   return h(
     "details",
-    { class: "env-section" },
+    { class: "env-section", open: !!(p.unavailable && client) },
     h("summary", { text: `Connect ${p.name}` }),
     p.description ? h("p", { class: "muted small-text", text: p.description }) : null,
     ...(p.unavailable
       ? [h("p", { class: "error-text", text: p.unavailable })]
       : [h("p", { class: "small-text", text: "Scopes this connection may be given. Sections and workspaces then get all or some of them." }), scopes.el, button]),
+    client,
+  );
+}
+
+// oauthClientForm shows the OAuth client a provider signs in with and, if
+// the environment does not set it, lets it be entered, changed or removed.
+// The saved secret is never shown: the API does not return it.
+function oauthClientForm(p) {
+  const c = p.oauth_client;
+  if (!c) return null;
+  const text = h("p", { class: "muted small-text", text: Integrations.oauthClientText(p) });
+  if (c.source === "environment") return h("div", { class: "oauth-client" }, text);
+  const field = { type: "text", autocomplete: "off", spellcheck: "false", autocapitalize: "off" };
+  const id = h("input", { ...field, value: c.client_id || "", placeholder: "Client ID" });
+  const secret = h("input", { ...field, type: "password", autocomplete: "new-password", placeholder: c.secret_set ? "Saved; enter a new one to replace it" : "Client secret" });
+  const save = h("button", { type: "button", class: "primary small", text: "Save OAuth client" });
+  const remove =
+    c.source === "settings"
+      ? h("button", { type: "button", class: "small danger", text: "Remove", title: "Connected accounts are kept, but cannot be used or signed in to until an OAuth client is set up again." })
+      : null;
+  const run = async (method, body, btn) => {
+    integrationsError("");
+    btn.disabled = true;
+    try {
+      await api(method, Integrations.oauthClientPath(p), body);
+      await loadIntegrations();
+      renderIntegrationSettings(); // also clears the secret field
+      loadChecks();
+    } catch (e) {
+      integrationsError(`${p.name}: ${e.message}`);
+      btn.disabled = false;
+    }
+  };
+  save.addEventListener("click", () => run("PUT", Integrations.oauthClientBody(id.value, secret.value), save));
+  if (remove) remove.addEventListener("click", () => confirm(`Remove ${p.name}'s OAuth client from Mosso?\n\nConnected accounts are kept, but cannot be used or signed in to until an OAuth client is set up again.`) && run("DELETE", undefined, remove));
+  for (const input of [id, secret]) {
+    input.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      save.click();
+    });
+  }
+  return h(
+    "div",
+    { class: "oauth-client" },
+    h("h4", { text: "OAuth client" }),
+    text,
+    h("p", { class: "muted small-text", text: `Register ${location.origin}/integrations/oauth/callback as an authorised redirect URI of the client.` }),
+    h("label", {}, "Client ID", id),
+    h("label", {}, "Client secret", secret),
+    h("div", { class: "oauth-client-actions" }, save, remove),
   );
 }
 
