@@ -102,6 +102,10 @@ identifier its credential is stored under, never the credential.
 Settings shows which one is in use, and why not if credentials cannot be
 stored.
 
+An OAuth client entered in Settings (see [OAuth](#oauth)) is kept in the
+same store, client ID and secret together, as `oauth-client-<provider>`
+(for example `oauth-client-google`).
+
 ### The encryption key (Linux)
 
 Mosso does not create, save or rotate the key: you manage it, outside
@@ -256,6 +260,18 @@ browser is sent back to the UI with the outcome. A provider stores whatever
 it needs to keep access (a refresh token) as the credential, and keeps
 short-lived tokens in memory only.
 
+A self-hosted Mosso signs in with an OAuth client of the user's own. A
+provider whose client can be entered in Settings implements
+`OAuthClientConfigurer` (`CheckOAuthClient`, `SetOAuthClient`) and
+describes its client in `Info.OAuthClient`: where it comes from
+(`environment`, `settings` or none), the client ID, and only *whether*
+there is a secret. `PUT /integrations/providers/{id}/oauth-client` saves
+a client in the [secret store](#where-credentials-are-kept) and hands it
+to the provider at once, so signing in works without a restart; Mosso hands
+it over again on every start. A client from the environment takes
+precedence: the provider then ignores the saved one, and the API refuses
+to change it.
+
 ### Resources
 
 The selection is rows in the database (`integration_resources`), and so is
@@ -377,10 +393,12 @@ credentials. No response contains a credential.
 
 | Method & path | Description |
 | --- | --- |
-| `GET /integrations` | `{"providers": [{"id", "name", "description", "scopes": [{"id", "name", "description"}], "fields": [{"id", "label", "help", "secret"}], "oauth", "resources", "resource_noun", "unavailable"}], "connections": [{"id", "provider", "label", "scopes", "created_at"}], "storage": "…", "storage_error": "…"}`; `storage_error` is empty unless credentials cannot be stored (no encryption key). |
+| `GET /integrations` | `{"providers": [{"id", "name", "description", "scopes": [{"id", "name", "description"}], "fields": [{"id", "label", "help", "secret"}], "oauth", "resources", "resource_noun", "unavailable", "oauth_client": {"source", "client_id", "secret_set", "env_client_id", "env_client_secret"}}], "connections": [{"id", "provider", "label", "scopes", "created_at"}], "storage": "…", "storage_error": "…"}`; `storage_error` is empty unless credentials cannot be stored (no encryption key). |
 | `POST /integrations/connections` | Body: `{"provider": "tracker", "fields": {"token": "…"}, "scopes": ["issues:read"]}`; `scopes` defaults to all of the provider's. `201` with the connection. `400` unknown provider or scope, no scopes, or the provider refused what was entered; `500` if the credential could not be stored (nothing is connected then); `503` if there is nowhere to store it encrypted (the provider is not asked). |
 | `DELETE /integrations/connections/{id}` | Revokes. `200` with `{"revoked": true}` and, if the service did not confirm, a `"warning"`. `404` unknown connection; `500` if the credential could not be deleted (nothing changes then). |
 | `POST /integrations/oauth/start`, `GET /integrations/oauth/callback` | Connecting an account of an OAuth provider in the browser; see [google.md](google.md#api). |
+| `PUT /integrations/providers/{id}/oauth-client` | Body `{"client_id", "client_secret"}`: saves the provider's OAuth client and uses it at once. Without `client_secret` the saved secret is kept if `client_id` is the same. `200` with the provider as `GET /integrations` lists it (never the secret). `400` if the client is not valid; `404` for a provider without a configurable client; `409` if the environment configures it; `500` if it could not be saved (nothing changes then); `503` if there is nowhere to store it encrypted. |
+| `DELETE /integrations/providers/{id}/oauth-client` | Removes the saved OAuth client. Connections are kept, but cannot be used or signed in to until a client is configured again. `200` with the provider; `409` if the environment configures it. |
 | `GET`, `POST /integrations/connections/{id}/resources`, `GET …/resources/search`, `PATCH`, `DELETE …/resources/{resource}` | The resources selected for a connection; see [google.md](google.md#api). `400` for a provider without resources. |
 | `GET /sections/{id}/integrations` | `{"integrations": [{"connection", "section": grant or null, "access"}]}`, one per connection. A grant is `{"enabled", "scopes", "resources": [{"id", "access"}]}`; `access` is `{"enabled", "scopes", "source", "resources"}` with source `section` or `none`, and the resources really reachable; each row also has `"resources"`, the connection's selection a grant can choose from. |
 | `POST /sections/{id}/integrations/{connection}` | Body: `{"enabled": true, "scopes": ["issues:read"], "resources": [{"id": "…", "access": "read"}]}` or `{"enabled": false}`; `resources` defaults to none. `200` with the section's integrations. `400` if a scope is not one of the connection's, enabled without scopes, or a resource is not selected for the connection or is given more access than the selection allows. |

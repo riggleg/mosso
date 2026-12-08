@@ -170,6 +170,83 @@ func TestInfoAndUnconfigured(t *testing.T) {
 	}
 }
 
+// TestOAuthClientFromSettings: a client entered in Settings is used for
+// sign-ins and token renewals from the next request on, unless the
+// environment configures one, which takes precedence.
+func TestOAuthClientFromSettings(t *testing.T) {
+	fake := googletest.New(t)
+	cfg := fake.Config()
+	cfg.ClientID, cfg.ClientSecret = "", ""
+	auth := &fakeAuth{scopes: []string{google.ScopeRead}}
+	p := google.New(auth, cfg)
+	if c := p.Info().OAuthClient; c == nil || c.Source != "" || c.SecretSet || c.EnvClientSecret != google.EnvClientSecret {
+		t.Fatalf("without a client: %+v", c)
+	}
+
+	client := integration.OAuthClient{ID: googletest.ClientID, Secret: googletest.ClientSecret}
+	for _, bad := range []integration.OAuthClient{
+		{},
+		{ID: googletest.ClientID},
+		{Secret: googletest.ClientSecret},
+		{ID: "123-abc", Secret: googletest.ClientSecret},
+		{ID: googletest.ClientSecret, Secret: googletest.ClientSecret},
+		{ID: "a b" + ".apps.googleusercontent.com", Secret: googletest.ClientSecret},
+		{ID: googletest.ClientID, Secret: "with space"},
+		{ID: googletest.ClientID, Secret: "tab\there"},
+	} {
+		err := p.CheckOAuthClient(bad)
+		if err == nil {
+			t.Fatalf("CheckOAuthClient(%q) accepted it", bad.ID)
+		}
+		if strings.Contains(err.Error(), googletest.ClientSecret) {
+			t.Fatalf("CheckOAuthClient: the error repeats the secret: %v", err)
+		}
+	}
+	if err := p.CheckOAuthClient(client); err != nil {
+		t.Fatal(err)
+	}
+	p.SetOAuthClient(client)
+	info := p.Info()
+	if info.Unavailable != "" || info.OAuthClient.Source != integration.OAuthClientFromSettings || info.OAuthClient.ClientID != googletest.ClientID || !info.OAuthClient.SecretSet {
+		t.Fatalf("with a client from Settings: %+v %+v", info, info.OAuthClient)
+	}
+	if raw, _ := json.Marshal(info); strings.Contains(string(raw), googletest.ClientSecret) {
+		t.Fatalf("Info has the secret: %s", raw)
+	}
+	auth.cred = connect(t, fake, p, oauthReq).Credential
+	auth.resources = []integration.Resource{{ID: "sheet-budget-0001", Name: "Budget", Kind: "spreadsheet", Access: integration.AccessRead}}
+
+	// Without a client nothing is signed in to, or renewed.
+	p.SetOAuthClient(integration.OAuthClient{})
+	if _, err := p.AuthURL(oauthReq); err == nil {
+		t.Fatal("a consent URL after the client was removed")
+	}
+	fake.ExpireAccessTokens()
+	if _, err := call(t, fake, p, "google_sheets_get", `{"spreadsheet_id":"sheet-budget-0001"}`); err == nil || !strings.Contains(err.Error(), "not set up") {
+		t.Fatalf("a call without a client: %v", err)
+	}
+	p.SetOAuthClient(client)
+	mustCall(t, fake, p, "google_sheets_get", `{"spreadsheet_id":"sheet-budget-0001"}`)
+
+	// The environment's client wins, and cannot be changed in Settings.
+	env := google.New(auth, fake.Config())
+	if err := env.CheckOAuthClient(client); err == nil || !strings.Contains(err.Error(), google.EnvClientID) {
+		t.Fatalf("CheckOAuthClient with the environment: %v", err)
+	}
+	env.SetOAuthClient(integration.OAuthClient{ID: "other.apps.googleusercontent.com", Secret: "other"})
+	if c := env.Info().OAuthClient; c.Source != integration.OAuthClientFromEnv || c.ClientID != googletest.ClientID {
+		t.Fatalf("with the environment: %+v", c)
+	}
+	// Half a client in the environment is not completed from Settings.
+	halfCfg := fake.Config()
+	halfCfg.ClientSecret = ""
+	half := google.New(auth, halfCfg)
+	half.SetOAuthClient(client)
+	if msg := half.Info().Unavailable; !strings.Contains(msg, google.EnvClientSecret) {
+		t.Fatalf("half a client in the environment: %q", msg)
+	}
+}
+
 func TestConnect(t *testing.T) {
 	fake := googletest.New(t)
 	p := google.New(&fakeAuth{}, fake.Config())

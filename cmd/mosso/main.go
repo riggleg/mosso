@@ -67,9 +67,6 @@ func main() {
 	if err := srv.RegisterProvider(googleProvider); err != nil {
 		log.Fatal(err)
 	}
-	if msg := googleProvider.Info().Unavailable; msg != "" {
-		log.Printf("Google accounts cannot be connected: %s", msg)
-	}
 	// Workspaces and chats are saved in a SQLite database: their history
 	// outlives restarts and sandboxes, and live ones are reconnected to.
 	if *dbPath == "" {
@@ -86,6 +83,10 @@ func main() {
 		log.Printf("workspaces saved in %s: their history can be read, but nothing can run until Vercel is configured", *dbPath)
 	} else {
 		log.Printf("workspaces saved in %s", *dbPath)
+	}
+	// After Restore, which loads an OAuth client entered in Settings.
+	if msg := googleProvider.Info().Unavailable; msg != "" {
+		log.Printf("Google accounts cannot be connected: %s", msg)
 	}
 	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	// Browsers keep event streams open; end them so shutdown need not wait.

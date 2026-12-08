@@ -77,6 +77,10 @@ type Info struct {
 	// example: no OAuth client is configured), for the user; "" if they
 	// can.
 	Unavailable string `json:"unavailable,omitempty"`
+	// OAuthClient describes the OAuth client the provider signs in with,
+	// for a provider whose client can be configured in Settings (an
+	// OAuthClientConfigurer); nil otherwise.
+	OAuthClient *OAuthClientInfo `json:"oauth_client,omitempty"`
 }
 
 // ConnectRequest is what the user entered to connect an account.
@@ -254,6 +258,53 @@ type OAuthProvider interface {
 	// Connect returns one. An error is shown to the user: it must not
 	// contain the code or a credential.
 	Exchange(ctx context.Context, req OAuthRequest, code string) (Account, error)
+}
+
+// OAuthClient is the OAuth client (the application registered with the
+// service) an OAuthProvider signs in with. The secret is a Credential, so
+// it formats as "[REDACTED]".
+type OAuthClient struct {
+	ID     string
+	Secret Credential
+}
+
+// OAuthClient sources, in OAuthClientInfo.Source.
+const (
+	// OAuthClientFromEnv: the environment configures the client, and
+	// takes precedence over Settings.
+	OAuthClientFromEnv = "environment"
+	// OAuthClientFromSettings: the client was entered in Settings.
+	OAuthClientFromSettings = "settings"
+)
+
+// OAuthClientInfo is what the API says about a provider's OAuth client.
+// It never contains the secret, only whether there is one.
+type OAuthClientInfo struct {
+	// Source is OAuthClientFromEnv, OAuthClientFromSettings, or "" if
+	// no client is configured.
+	Source    string `json:"source"`
+	ClientID  string `json:"client_id,omitempty"`
+	SecretSet bool   `json:"secret_set"`
+	// EnvClientID and EnvClientSecret name the environment variables
+	// that configure the client instead, for headless deployments.
+	EnvClientID     string `json:"env_client_id,omitempty"`
+	EnvClientSecret string `json:"env_client_secret,omitempty"`
+}
+
+// OAuthClientConfigurer is implemented by OAuthProviders whose OAuth
+// client can be entered in Settings. Mosso keeps a client entered there in
+// its SecretStore and hands it to the provider at startup and whenever it
+// changes. A client configured in the environment takes precedence: then
+// CheckOAuthClient refuses and SetOAuthClient does nothing.
+type OAuthClientConfigurer interface {
+	OAuthProvider
+	// CheckOAuthClient returns nil if c may be configured: the
+	// environment does not configure a client and c looks valid. An error
+	// is shown to the user: it must not contain the secret.
+	CheckOAuthClient(c OAuthClient) error
+	// SetOAuthClient makes the provider sign in with c from now on; the
+	// zero OAuthClient removes it.
+	SetOAuthClient(c OAuthClient)
 }
 
 // OAuthRequest is one browser round trip of an OAuthProvider.

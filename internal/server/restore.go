@@ -104,6 +104,7 @@ func (s *Server) Restore(ctx context.Context, dbPath, legacyDir string) error {
 	if err := s.secrets.Ready(); err != nil && (!errors.Is(err, integration.ErrNoKey) || len(s.providers.Infos()) > 0) {
 		log.Printf("integration credentials cannot be stored or read: %v", err)
 	}
+	secrets := s.secrets
 	s.defaultImage, s.defaultSetupScript = image, script
 	// Deleting a section clears the setting; anything else unreadable
 	// means no default.
@@ -115,6 +116,10 @@ func (s *Server) Restore(ctx context.Context, dbPath, legacyDir string) error {
 		log.Printf("the saved default model %q is no longer offered; using %s until another is chosen", model, s.defaultModel)
 	}
 	s.mu.Unlock()
+	// OAuth clients entered in Settings, so signing in works at once.
+	if secrets.Ready() == nil {
+		s.loadOAuthClients(ctx, secrets)
+	}
 
 	// Load: every workspace, from the database alone.
 	type loaded struct {

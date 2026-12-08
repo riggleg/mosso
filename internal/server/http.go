@@ -89,6 +89,9 @@ type Server struct {
 	// reading, so none of them sees or leaves a connection half made or
 	// half revoked. Lock it before mu, never after.
 	connMu sync.RWMutex
+	// oauthClientMu lets one change of an OAuth client entered in
+	// Settings happen at a time (see integration_client.go).
+	oauthClientMu sync.Mutex
 
 	// ctx is cancelled by Shutdown; background work (Claude turns,
 	// workspace setup) derives from it instead of from a request.
@@ -198,6 +201,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /integrations", s.listIntegrations)
 	mux.HandleFunc("POST /integrations/connections", s.connectIntegration)
 	mux.HandleFunc("DELETE /integrations/connections/{connection}", s.revokeIntegration)
+	mux.HandleFunc("PUT /integrations/providers/{provider}/oauth-client", s.setOAuthClient)
+	mux.HandleFunc("DELETE /integrations/providers/{provider}/oauth-client", s.deleteOAuthClient)
 	mux.HandleFunc("POST /integrations/oauth/start", s.startOAuth)
 	mux.HandleFunc("GET /integrations/oauth/callback", s.finishOAuth)
 	mux.HandleFunc("GET /integrations/connections/{connection}/resources", s.listResources)
@@ -264,7 +269,7 @@ func isLoopbackHost(host string) bool {
 
 // localOnly protects the unauthenticated API from browsers: it rejects
 // requests whose Host is not loopback (DNS rebinding), cross-origin requests
-// from non-loopback pages, and POSTs and PATCHes without a JSON content type
+// from non-loopback pages, and POSTs, PATCHes and PUTs without a JSON content type
 // (a POST would otherwise be a "simple" cross-site request sent without a
 // CORS preflight).
 func localOnly(next http.Handler) http.Handler {
@@ -284,7 +289,7 @@ func localOnly(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
+		if r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut {
 			mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 			// Uploads are multipart; the Host and Origin checks above
 			// still apply to them.

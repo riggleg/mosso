@@ -222,3 +222,19 @@ test("what a grant gives says how many files", () => {
   assert.strictEqual(Integrations.describe(google, { enabled: true, scopes: ["files:read"], resources: [{ id: "a", access: "read" }, { id: "b", access: "write" }] }), "on: Read selected files · 2 files");
   assert.strictEqual(Integrations.describe(tracker, { enabled: true, scopes: ["issues:read"] }), "on: Read issues");
 });
+
+test("an OAuth client is described without its secret, and saved with it only when entered", () => {
+  const env = { env_client_id: "MOSSO_GOOGLE_CLIENT_ID", env_client_secret: "MOSSO_GOOGLE_CLIENT_SECRET" };
+  const google = (c) => ({ id: "google", name: "Google", oauth_client: c && { ...env, ...c } });
+  assert.strictEqual(Integrations.oauthClientText(google(null)), "");
+  assert.match(Integrations.oauthClientText(google({ source: "" })), /No OAuth client.*MOSSO_GOOGLE_CLIENT_ID and MOSSO_GOOGLE_CLIENT_SECRET/);
+  assert.match(Integrations.oauthClientText(google({ source: "environment", client_id: "x.apps.googleusercontent.com", secret_set: true })), /take precedence/);
+  assert.strictEqual(
+    Integrations.oauthClientText(google({ source: "settings", client_id: "x.apps.googleusercontent.com", secret_set: true })),
+    "OAuth client x.apps.googleusercontent.com, saved in Settings, with its secret.",
+  );
+  assert.deepStrictEqual(Integrations.oauthClientBody(" x.apps.googleusercontent.com ", " s3cret "), { client_id: "x.apps.googleusercontent.com", client_secret: "s3cret" });
+  // An empty secret keeps the saved one.
+  assert.deepStrictEqual(Integrations.oauthClientBody("x.apps.googleusercontent.com", "  "), { client_id: "x.apps.googleusercontent.com" });
+  assert.strictEqual(Integrations.oauthClientPath(google({})), "/integrations/providers/google/oauth-client");
+});

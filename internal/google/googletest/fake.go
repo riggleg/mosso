@@ -19,7 +19,7 @@ import (
 
 // The fake's OAuth client, account and the code its consent page "gives".
 const (
-	ClientID     = "test.apps.test"
+	ClientID     = "test.apps.googleusercontent.com"
 	ClientSecret = "fake-xxxxxxxxxxxx"
 	Code         = "fake-cccccccccccc"
 	Email        = "ada@example.com"

@@ -142,6 +142,33 @@ const Integrations = (() => {
     return { provider: p.id, scopes: (p.scopes || []).map((s) => s.id).filter((id) => scopes.includes(id)) };
   }
 
+  // oauthClientText describes a provider's OAuth client (p.oauth_client)
+  // for Settings, or "" if it has none to configure. It never has the
+  // secret: the API only says whether there is one.
+  function oauthClientText(p) {
+    const c = p.oauth_client;
+    if (!c) return "";
+    if (c.source === "environment") {
+      return `The OAuth client is set with ${c.env_client_id} and ${c.env_client_secret} when Mosso starts. They take precedence over Settings.`;
+    }
+    if (c.source === "settings") return `OAuth client ${c.client_id}, saved in Settings, with its secret.`;
+    return `No OAuth client is set up. Enter one below, or start Mosso with ${c.env_client_id} and ${c.env_client_secret}.`;
+  }
+
+  // oauthClientBody is the body that saves an OAuth client entered in
+  // Settings. An empty secret keeps the saved one if the client ID is the
+  // same, so it need not be entered again.
+  function oauthClientBody(clientID, secret) {
+    const body = { client_id: (clientID || "").trim() };
+    if ((secret || "").trim()) body.client_secret = secret.trim();
+    return body;
+  }
+
+  // oauthClientPath is the API path of a provider's OAuth client.
+  function oauthClientPath(p) {
+    return "/integrations/providers/" + encodeURIComponent(p.id) + "/oauth-client";
+  }
+
   // oauthReturn reads what Mosso put in the page's address after the
   // browser came back from a provider's sign-in: null if nothing, else
   // {ok, message}, with the new connection's ID if one was made.
@@ -189,7 +216,7 @@ const Integrations = (() => {
 
   return {
     provider, connectionName, scopeNames, describe, sectionRows, mode, inheritText, startScopes, change, connectBody,
-    oauthStartBody, oauthReturn, accessName, resourceSummary, isLink, selectBody, searchResults,
+    oauthStartBody, oauthReturn, oauthClientText, oauthClientBody, oauthClientPath, accessName, resourceSummary, isLink, selectBody, searchResults,
     startResources, resourceChoices, choiceName, grantResources,
   };
 })();
