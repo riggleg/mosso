@@ -195,7 +195,7 @@ same shape as in [claude-code.md](claude-code.md)), `result` (`result`,
 A `claude` event's `images` lists the images it shows, as references into
 `images/` (`id`, `type`, `size`, `name`, `path`, `ref`), never their bytes.
 
-The worker reports protocol `version` 4 (3 added the image store, 4 message keys). When Mosso finds an idle worker of
+The worker reports protocol `version` 6 (3 added the image store, 4 message keys, 5 `github_push`'s force argument, 6 the Google tools). When Mosso finds an idle worker of
 another version in a sandbox (started by an earlier Mosso), it stops it and
 starts its own, over the same event log.
 

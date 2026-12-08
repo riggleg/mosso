@@ -6,6 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"github.com/riggleg/mosso/internal/google"
+	"github.com/riggleg/mosso/internal/google/googletest"
+	"github.com/riggleg/mosso/internal/integration"
 	"image"
 	"image/color"
 	"image/png"
@@ -229,7 +232,14 @@ func fakeSections(t *testing.T, h http.Handler) {
 func fakeIntegrations(t *testing.T, srv *Server) {
 	// Never the real Keychain: credentials stay in memory.
 	withIntegrations(t, &fakeProvider{}, nil)(srv)
+	// Google too, over a fake Google: Settings can select its files.
+	// (Signing in from the page goes to the fake's blank consent page.)
+	g := googletest.New(t)
+	withGoogle(t, g)(srv)
 	h := srv.Handler()
+	gconn := connectGoogle(t, h, g, google.ScopeRead, google.ScopeWrite)
+	selectFile(t, h, gconn, "sheet-budget-0001", integration.AccessWrite)
+	selectFile(t, h, gconn, "doc-roadmap-00001", integration.AccessRead)
 	all := connectTracker(t, h)
 	readOnly := connectTracker(t, h, "issues:read")
 	fakeSections(t, h)
@@ -240,6 +250,8 @@ func fakeIntegrations(t *testing.T, srv *Server) {
 		}
 	}
 	do(t, h, http.MethodPost, "/sections/"+sid(perx.ID)+"/integrations/"+sid(all.ID), grantBody(t, "issues:read", "issues:write"))
+	// The section gets one of the Google account's two files, to read.
+	do(t, h, http.MethodPost, "/sections/"+sid(perx.ID)+"/integrations/"+sid(gconn.ID), filesGrant(t, false, "doc-roadmap-00001", "read"))
 	do(t, h, http.MethodPost, "/sections/"+sid(perx.ID)+"/integrations/"+sid(readOnly.ID), grantBody(t, "issues:read"))
 	var list struct {
 		Workspaces []testSectionWorkspace `json:"workspaces"`

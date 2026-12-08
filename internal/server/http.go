@@ -71,8 +71,14 @@ type Server struct {
 	// in memory only. Guarded by mu.
 	store *store
 	// providers are the integration providers this Mosso offers (see
-	// integrations.go); none yet. Registered before serving.
+	// integrations.go). Registered before serving.
 	providers integration.Registry
+	// toolProviders are the providers that run agent tools, by tool name
+	// (see runTool). Set by RegisterProvider.
+	toolProviders map[string]integration.ToolProvider
+	// oauth are the OAuth round trips in progress (see
+	// integration_oauth.go), by state; guarded by mu.
+	oauth map[string]oauthFlow
 	// secrets keeps the credentials of integration connections on this
 	// machine. Restore sets it unless it is set already (tests); guarded
 	// by mu.
@@ -192,6 +198,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /integrations", s.listIntegrations)
 	mux.HandleFunc("POST /integrations/connections", s.connectIntegration)
 	mux.HandleFunc("DELETE /integrations/connections/{connection}", s.revokeIntegration)
+	mux.HandleFunc("POST /integrations/oauth/start", s.startOAuth)
+	mux.HandleFunc("GET /integrations/oauth/callback", s.finishOAuth)
+	mux.HandleFunc("GET /integrations/connections/{connection}/resources", s.listResources)
+	mux.HandleFunc("GET /integrations/connections/{connection}/resources/search", s.searchResources)
+	mux.HandleFunc("POST /integrations/connections/{connection}/resources", s.addResource)
+	mux.HandleFunc("PATCH /integrations/connections/{connection}/resources/{resource}", s.setResourceAccess)
+	mux.HandleFunc("DELETE /integrations/connections/{connection}/resources/{resource}", s.removeResource)
 	mux.HandleFunc("GET /sections/{id}/integrations", s.sectionIntegrations)
 	mux.HandleFunc("POST /sections/{id}/integrations/{connection}", s.setSectionIntegration)
 	mux.HandleFunc("GET /workspaces/{name}/integrations", s.workspaceIntegrations)

@@ -271,6 +271,7 @@ function openSettings(toIntegrations) {
   $("settings-error").classList.add("hidden");
   $("settings-submit").disabled = false;
   $("integrations-error").classList.add("hidden");
+  $("integrations-note").classList.add("hidden");
   renderIntegrationSettings();
   $("settings-dialog").showModal();
   if (toIntegrations === true) $("integrations-heading").scrollIntoView();
@@ -333,6 +334,123 @@ function scopeBoxes(p, ids, checked) {
   return { el, ticked: () => boxes.filter(([, box]) => box.checked).map(([id]) => id) };
 }
 
+// openResources are the connections whose resource panel is open, so it
+// stays open when the list is drawn again.
+const openResources = new Set();
+
+// loadResources fills a connection's resource panel: what is selected,
+// each read-only or read/write, and a box to search the account or paste
+// a link. Agents only ever reach what is selected here.
+async function loadResources(conn, p, panel) {
+  const base = `/integrations/connections/${conn.id}/resources`;
+  const noun = p.resource_noun || "resources";
+  const summary = h("p", { class: "muted small-text", text: "Loading…" });
+  const list = h("ul", { class: "resources" });
+  const results = h("ul", { class: "resources results" });
+  const error = h("p", { class: "error-text hidden" });
+  const box = h("input", { type: "text", placeholder: `Search this account's ${noun} by name, or paste a link`, autocomplete: "off", spellcheck: "false" });
+  const find = h("button", { type: "button", class: "small", text: "Search" });
+  let selected = [];
+  let found = [];
+  const fail = (msg) => {
+    error.textContent = msg || "";
+    error.classList.toggle("hidden", !msg);
+  };
+  // run makes a change and draws what the server says is selected now.
+  const run = async (method, path, body) => {
+    fail("");
+    try {
+      selected = (await api(method, path, body)).resources;
+      draw();
+      return true;
+    } catch (e) {
+      fail(e.message);
+      return false;
+    }
+  };
+  const link = (r) => (r.url ? h("a", { href: r.url, target: "_blank", rel: "noopener noreferrer", text: r.name }) : h("span", { text: r.name }));
+  function draw() {
+    summary.textContent = Integrations.resourceSummary(p, selected);
+    list.replaceChildren(
+      ...selected.map((r) => {
+        const access = h("select", { class: "compact", "aria-label": `Access to ${r.name}` }, h("option", { value: "read", text: Integrations.accessName("read") }), h("option", { value: "write", text: Integrations.accessName("write") }));
+        access.value = r.access;
+        access.addEventListener("change", () => run("PATCH", `${base}/${encodeURIComponent(r.id)}`, { access: access.value }));
+        return h(
+          "li",
+          {},
+          h("span", { class: "res-name" }, link(r)),
+          h("span", { class: "muted small-text", text: r.kind || "" }),
+          access,
+          h("button", { type: "button", class: "small", text: "Remove", title: "Agents can no longer reach it", onclick: () => run("DELETE", `${base}/${encodeURIComponent(r.id)}`) }),
+        );
+      }),
+    );
+    results.replaceChildren(
+      ...Integrations.searchResults(found, selected).map((r) =>
+        h(
+          "li",
+          {},
+          h("span", { class: "res-name" }, link(r)),
+          h("span", { class: "muted small-text", text: r.kind || "" }),
+          r.selected ? h("span", { class: "muted small-text", text: "selected" }) : h("button", { type: "button", class: "small", text: "Add", title: "Select it, read only; you can allow writing afterwards", onclick: () => run("POST", base, Integrations.selectBody(r.id, "read")) }),
+        ),
+      ),
+    );
+  }
+  const go = async () => {
+    const text = box.value.trim();
+    find.disabled = true;
+    try {
+      if (Integrations.isLink(text)) {
+        if (await run("POST", base, Integrations.selectBody(text, "read"))) box.value = "";
+        return;
+      }
+      fail("");
+      found = (await api("GET", `${base}/search?q=${encodeURIComponent(text)}`)).results;
+      draw();
+      if (!found.length) fail(`No ${noun} with that in their name. You can also paste a link.`);
+    } catch (e) {
+      fail(e.message);
+    } finally {
+      find.disabled = false;
+    }
+  };
+  find.addEventListener("click", go);
+  box.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault(); // not the Settings form
+    go();
+  });
+  panel.replaceChildren(summary, list, h("div", { class: "resource-search" }, box, find), results, error);
+  try {
+    selected = (await api("GET", base)).resources;
+    draw();
+  } catch (e) {
+    summary.textContent = "";
+    fail(e.message);
+  }
+}
+
+// showOAuthReturn runs when the page loads: if the browser has just come
+// back from a provider's sign-in, it opens Settings at Integrations with
+// the outcome, and takes it out of the address.
+function showOAuthReturn() {
+  const back = Integrations.oauthReturn(location.search);
+  if (!back) return;
+  history.replaceState(null, "", location.pathname);
+  if (back.ok) {
+    // Open the new account's files: selecting them is the next thing to do.
+    const conn = connections().find((c) => c.id === back.connection);
+    if (conn && providerOf(conn).resources) openResources.add(conn.id);
+  }
+  openSettings(true);
+  integrationsError(back.ok ? "" : back.message);
+  const note = $("integrations-note");
+  note.textContent = back.ok ? `${back.message} Select what Mosso may use below, then choose which of it each section or workspace gets, in the section's dialog or the workspace's Integrations.` : "";
+  note.classList.toggle("hidden", !back.ok);
+}
+
 // renderIntegrationSettings fills the Integrations part of Settings: the
 // connected accounts, and a form to connect one for each provider.
 function renderIntegrationSettings() {
@@ -347,12 +465,30 @@ function renderIntegrationSettings() {
     ...data.connections.map((c) => {
       const p = providerOf(c);
       const scopes = Integrations.scopeNames(p, c.scopes).join(", ");
+      const panel = p.resources ? h("div", { class: "resource-panel" + (openResources.has(c.id) ? "" : " hidden") }) : null;
+      const files =
+        panel &&
+        h("button", {
+          type: "button",
+          class: "small",
+          text: p.resource_noun ? p.resource_noun[0].toUpperCase() + p.resource_noun.slice(1) : "Resources",
+          title: `Choose the ${p.resource_noun || "resources"} of this account that Mosso may use`,
+          onclick: () => {
+            if (openResources.delete(c.id)) return panel.classList.add("hidden");
+            openResources.add(c.id);
+            panel.classList.remove("hidden");
+            loadResources(c, p, panel);
+          },
+        });
+      if (panel && openResources.has(c.id)) loadResources(c, p, panel);
       return h(
         "li",
         {},
         h("span", { class: "conn-name", text: Integrations.connectionName(p, c), title: `Connected ${new Date(c.created_at).toLocaleString()}` }),
         h("span", { class: "muted small-text conn-scopes", text: scopes, title: "Scopes: " + scopes }),
+        files,
         h("button", { type: "button", class: "small danger", text: "Revoke", onclick: (e) => revokeConnection(c, e.target) }),
+        panel,
       );
     }),
   );
@@ -367,6 +503,7 @@ function renderIntegrationSettings() {
 // lives inside the Settings form, so Enter in a field connects instead of
 // submitting that.
 function providerForm(p) {
+  if (p.oauth) return oauthProviderForm(p);
   const inputs = (p.fields || []).map((f) => [f, h("input", { type: f.secret ? "password" : "text", autocomplete: f.secret ? "new-password" : "off", spellcheck: "false", autocapitalize: "off" })]);
   const scopes = scopeBoxes(p, p.scopes.map((x) => x.id), p.scopes.map((x) => x.id));
   const button = h("button", { type: "button", class: "primary small connect-button", text: "Connect" });
@@ -408,6 +545,35 @@ function providerForm(p) {
   );
 }
 
+// oauthProviderForm is providerForm for a provider whose accounts are
+// connected by signing in on the provider's own pages: the scopes, and a
+// button that sends the browser there. It comes back to showOAuthReturn.
+function oauthProviderForm(p) {
+  const scopes = scopeBoxes(p, p.scopes.map((x) => x.id), p.scopes.map((x) => x.id));
+  const button = h("button", { type: "button", class: "primary small connect-button", text: `Sign in with ${p.name}` });
+  button.addEventListener("click", async () => {
+    integrationsError("");
+    const body = Integrations.oauthStartBody(p, scopes.ticked());
+    if (!body.scopes.length) return integrationsError(`${p.name}: choose at least one scope.`);
+    button.disabled = true;
+    try {
+      location.assign((await api("POST", "/integrations/oauth/start", body)).url);
+    } catch (e) {
+      integrationsError(`${p.name}: ${e.message}`);
+      button.disabled = false;
+    }
+  });
+  return h(
+    "details",
+    { class: "env-section" },
+    h("summary", { text: `Connect ${p.name}` }),
+    p.description ? h("p", { class: "muted small-text", text: p.description }) : null,
+    ...(p.unavailable
+      ? [h("p", { class: "error-text", text: p.unavailable })]
+      : [h("p", { class: "small-text", text: "Scopes this connection may be given. Sections and workspaces then get all or some of them." }), scopes.el, button]),
+  );
+}
+
 async function revokeConnection(conn, button) {
   const name = Integrations.connectionName(providerOf(conn), conn);
   if (!confirm(`Revoke ${name}?\n\nMosso deletes its stored credential, and every section and workspace loses access to this account at once. To use it again you have to connect it and enable it again.`)) return;
@@ -415,6 +581,7 @@ async function revokeConnection(conn, button) {
   button.disabled = true;
   try {
     const res = await api("DELETE", "/integrations/connections/" + conn.id);
+    openResources.delete(conn.id);
     await loadIntegrations();
     renderIntegrationSettings();
     loadChecks();
@@ -427,8 +594,9 @@ async function revokeConnection(conn, button) {
 
 // grantEditor builds one connection's controls: in the section dialog a
 // tick box (on or off), in the workspace dialog a menu that can also
-// follow the section. The scopes show while it is on. value() is what the
-// controls say, for Integrations.change.
+// follow the section. The scopes and, for a provider with resources, the
+// files it gives show while it is on. value() is what the controls say,
+// for Integrations.change.
 function grantEditor(row, forWorkspace, hasSection) {
   const p = providerOf(row.connection);
   const name = Integrations.connectionName(p, row.connection);
@@ -449,10 +617,50 @@ function grantEditor(row, forWorkspace, hasSection) {
     head = h("label", { class: "inline" }, toggle, name);
   }
   const mode = () => (forWorkspace ? toggle.value : toggle.checked ? "on" : "off");
-  const sync = () => scopes.el.classList.toggle("hidden", mode() !== "on");
+  // The files this grant gives, of the ones selected for the connection.
+  // None unless chosen here: selecting a file in Settings gives it to no
+  // section or workspace.
+  const files = p.resources ? h("div", { class: "grant-resources" }) : null;
+  let selection = row.resources;
+  const chosen = Integrations.startResources(row, forWorkspace);
+  const drawFiles = () => {
+    if (!files) return;
+    const noun = p.resource_noun || "resources";
+    if (!selection) return files.replaceChildren(h("p", { class: "muted small-text", text: "Loading…" }));
+    if (!selection.length) return files.replaceChildren(h("p", { class: "muted small-text", text: `No ${noun} are selected for this account yet, so there is nothing to give. Select them in Settings (${noun[0].toUpperCase() + noun.slice(1)}, next to the account).` }));
+    files.replaceChildren(
+      h("p", { class: "small-text", text: `Which of the account's selected ${noun} it gets. None unless you choose.` }),
+      ...Integrations.resourceChoices(selection, chosen).map((c) => {
+        const pick = h("select", { class: "compact", "aria-label": `${name}: ${c.name}` }, ...c.options.map((o) => h("option", { value: o, text: Integrations.choiceName(o) })));
+        pick.value = c.value;
+        chosen[c.id] = c.value;
+        pick.addEventListener("change", () => (chosen[c.id] = pick.value));
+        return h("div", { class: "grant-resource" }, h("span", { class: "res-name", text: c.name, title: c.options.includes("write") ? "" : "Read-only for the connection (Settings)" }), h("span", { class: "muted small-text", text: c.kind }), pick);
+      }),
+    );
+  };
+  drawFiles();
+  if (files && !selection) {
+    // A section that does not exist yet has no rows from the server.
+    api("GET", `/integrations/connections/${row.connection.id}/resources`)
+      .then((data) => (selection = data.resources))
+      .catch(() => (selection = []))
+      .then(drawFiles);
+  }
+  const sync = () => {
+    scopes.el.classList.toggle("hidden", mode() !== "on");
+    if (files) files.classList.toggle("hidden", mode() !== "on");
+  };
   toggle.addEventListener("change", sync);
   sync();
-  return { el: h("div", { class: "grant" }, head, scopes.el), row, name, mode, value: () => ({ mode: mode(), scopes: scopes.ticked() }) };
+  return {
+    el: h("div", { class: "grant" }, head, scopes.el, files),
+    row,
+    name,
+    mode,
+    value: () => ({ mode: mode(), scopes: scopes.ticked(), resources: { ...chosen } }),
+    selection: () => selection || [],
+  };
 }
 
 // grantChanges works out the requests that save a dialog's editors. It
@@ -460,7 +668,7 @@ function grantEditor(row, forWorkspace, hasSection) {
 function grantChanges(editors, forWorkspace) {
   const out = [];
   for (const ed of editors) {
-    const c = Integrations.change(ed.row, forWorkspace, ed.value());
+    const c = Integrations.change(ed.row, forWorkspace, ed.value(), ed.selection());
     if (c && c.error) throw new Error(`${ed.name}: ${c.error}`);
     if (c) out.push({ ...c, connection: ed.row.connection.id });
   }
@@ -2345,7 +2553,7 @@ function init() {
     t.style.height = t.scrollHeight + 2 + "px";
   });
 
-  refreshList().then(loadChecks);
+  refreshList().then(loadChecks).then(showOAuthReturn);
   setInterval(refreshList, 5000);
   setInterval(() => {
     renderExpiry();

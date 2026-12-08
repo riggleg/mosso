@@ -174,7 +174,9 @@ These come in addition to the endpoints in [github.md](github.md) and
 (`GET /settings`, `POST /settings`), [sections.md](sections.md#api)
 (`/sections`, `POST /workspaces/{name}/section`) and
 [integrations.md](integrations.md#api) (`/integrations`,
-`/sections/{id}/integrations`, `/workspaces/{name}/integrations`).
+`/sections/{id}/integrations`, `/workspaces/{name}/integrations`) and
+[google.md](google.md#api) (`/integrations/oauth/…`,
+`/integrations/connections/{id}/resources`).
 
 | Method & path                              | Description |
 | ------------------------------------------ | ----------- |

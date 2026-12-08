@@ -14,6 +14,7 @@ import (
 
 	"github.com/riggleg/mosso/internal/claude"
 	"github.com/riggleg/mosso/internal/github"
+	"github.com/riggleg/mosso/internal/google"
 	"github.com/riggleg/mosso/internal/server"
 	"github.com/riggleg/mosso/internal/vercel"
 )
@@ -60,6 +61,15 @@ func main() {
 		log.Print("git is not installed on this machine: workspaces cannot fetch from or push to GitHub until it is (on macOS: xcode-select --install)")
 	}
 	srv := server.New(client)
+	// Integration providers. Google's tools get credentials through the
+	// server (the integration.Authorizer), on this machine only.
+	googleProvider := google.New(srv, google.ConfigFromEnv())
+	if err := srv.RegisterProvider(googleProvider); err != nil {
+		log.Fatal(err)
+	}
+	if msg := googleProvider.Info().Unavailable; msg != "" {
+		log.Printf("Google accounts cannot be connected: %s", msg)
+	}
 	// Workspaces and chats are saved in a SQLite database: their history
 	// outlives restarts and sandboxes, and live ones are reconnected to.
 	if *dbPath == "" {

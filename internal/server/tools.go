@@ -378,6 +378,16 @@ func (s *Server) runTool(whole context.Context, ws *workspace, call worker.ToolC
 	if !ok {
 		return nil, fmt.Errorf("unknown tool %q", call.Name)
 	}
+	// An integration's tool: its provider runs it, for the workspace the
+	// call was claimed from (never one the arguments name), and gets the
+	// account's credential only through Authorize. It needs no GitHub.
+	if p := s.toolProviders[call.Name]; p != nil {
+		result, err := p.CallTool(ctx, ws.Name, call.Name, call.Arguments)
+		if err != nil && ctx.Err() != nil {
+			err = fmt.Errorf("%w (Mosso stopped waiting after %s; if this was a change, read the file back before trying again)", err, toolTimeout)
+		}
+		return result, err
+	}
 	s.mu.Lock()
 	env := toolEnv{ws: ws, repo: ws.Repo, base: ws.Base, branch: ws.Branch, owned: slices.Clone(ws.owned), git: ws.git}
 	if env.git != nil {
