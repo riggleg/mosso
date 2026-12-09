@@ -249,7 +249,7 @@ dialog ol.steps ul { margin: 4px 0 0; padding-left: 18px; }
 .tool-body .copyable > .copy-btn { top: 10px; right: 4px; background: var(--bg); }
 .tool-body .copyable > pre { padding-right: 32px; }
 .copyable:hover > .copy-btn, .copyable > .copy-btn:focus-visible, .copyable > .copy-btn.copied { opacity: 1; }
-.md .copyable { margin: 1em 0; }
+:where(.md) .copyable { margin: 1em 0; } /* below .md > :first-child */
 .md .copyable > pre { margin: 0; padding-right: 34px; }
 /* A code span's button follows it, faint until hovered. */
 .code-copy > .copy-btn { width: 17px; height: 17px; margin-left: 1px; opacity: 0.45; }
