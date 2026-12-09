@@ -11,6 +11,12 @@ class Node {
     this.childNodes = [];
     this.dataset = {};
     this.attrs = {};
+    const classes = new Set();
+    this.classList = {
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      contains: (c) => classes.has(c),
+    };
   }
   appendChild(n) {
     if (n.tagName === "#fragment") this.childNodes.push(...n.childNodes);
@@ -39,7 +45,12 @@ global.document = {
   createDocumentFragment: () => new Node("#fragment"),
   createTextNode: text,
 };
-global.window = {};
+global.window = { isSecureContext: true };
+const copied = [];
+Object.defineProperty(global, "navigator", {
+  value: { clipboard: { writeText: async (t) => void copied.push(t) } },
+  configurable: true,
+});
 require("../web/assets/markdown.js");
 const render = (md, opts) => window.renderMarkdown(md, opts);
 
@@ -106,4 +117,29 @@ test("images inside lists, quotes and tables are resolved too", () => {
   const refs = [];
   render("- ![a](a.png)\n\n> ![b](b.png)\n\n| x |\n| -- |\n| ![c](c.png) |", { image: (ref) => (refs.push(ref), null) });
   assert.deepStrictEqual(refs, ["a.png", "b.png", "c.png"]);
+});
+
+// click presses a copy button and waits for the clipboard write.
+async function click(b) {
+  b.onclick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+}
+
+test("code blocks and code spans get a copy button", async () => {
+  copied.length = 0;
+  const root = render("Run `go test ./...` then:\n\n```sh\nmake worker\ngo vet ./...\n```");
+  const buttons = root.find("button");
+  assert.strictEqual(buttons.length, 2);
+  await click(buttons[0]);
+  await click(buttons[1]);
+  assert.deepStrictEqual(copied, ["go test ./...", "make worker\ngo vet ./..."]);
+  assert.ok(buttons[1].classList.contains("copied"));
+  assert.strictEqual(buttons[1].title, "Copied");
+  assert.strictEqual(root.textContent, "Run go test ./... then:make worker\ngo vet ./...", "buttons add no text");
+});
+
+test("code inside a link gets no copy button", () => {
+  const root = render("[`docs`](https://example.com) and `x`");
+  assert.strictEqual(root.find("a")[0].find("button").length, 0);
+  assert.strictEqual(root.find("button").length, 1);
 });
