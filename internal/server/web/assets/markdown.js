@@ -7,6 +7,9 @@
 // horizontal rules, `code`, **bold**, *italic*, [links](https://…), bare
 // URLs and ![images](…). Anything else is shown as plain text.
 //
+// Code blocks and code spans get a copy button (window.copyButton, which
+// app.js also uses for tool input and output).
+//
 // Images never load from the reference Claude wrote: renderMarkdown(text,
 // { image(ref, alt) }) asks the caller for a node to show instead (Mosso
 // serves the images the sandbox worker resolved). Without one, an http(s)
@@ -19,6 +22,61 @@
     const e = document.createElement(tag);
     if (cls) e.className = cls;
     return e;
+  }
+
+  // copyText puts text on the clipboard. navigator.clipboard needs a secure
+  // context (Mosso on localhost is one); the textarea fallback covers the
+  // rest.
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    return new Promise((resolve, reject) => {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      ok ? resolve() : reject(new Error("copy failed"));
+    });
+  }
+
+  // copyButton returns an icon button that copies text (a string, or a
+  // function returning one) and briefly shows whether it worked.
+  function copyButton(text) {
+    const b = el("button", "copy-btn");
+    b.type = "button";
+    b.title = "Copy";
+    let timer;
+    b.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const done = (cls, title) => {
+        b.classList.remove("copied", "copy-failed");
+        b.classList.add(cls);
+        b.title = title;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          b.classList.remove(cls);
+          b.title = "Copy";
+        }, 1500);
+      };
+      copyText(typeof text === "function" ? text() : text).then(
+        () => done("copied", "Copied"),
+        () => done("copy-failed", "Copy failed"),
+      );
+    };
+    return b;
+  }
+
+  // copyable wraps node in a box with a copy button in its top right corner.
+  function copyable(node, text) {
+    const box = el("div", "copyable");
+    box.appendChild(node);
+    box.appendChild(copyButton(text));
+    return box;
   }
 
   function safeURL(url) {
@@ -50,6 +108,9 @@
 
   // options are the current render's options (see renderMarkdown).
   let options = {};
+  // inLink counts the links being built: code in a link text gets no copy
+  // button, which would be a button inside the link.
+  let inLink = 0;
 
   // image shows ![alt](ref): what the caller provides, else a link for an
   // http(s) reference, else the alt text. It never sets an image source.
@@ -80,13 +141,26 @@
       if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
       if (m[2] !== undefined) {
         const c = el("code");
-        c.textContent = m[2].replace(/^ (.*) $/, "$1");
-        parent.appendChild(c);
+        const code = m[2].replace(/^ (.*) $/, "$1");
+        c.textContent = code;
+        if (inLink) {
+          parent.appendChild(c);
+        } else {
+          const span = el("span", "code-copy");
+          span.appendChild(c);
+          span.appendChild(copyButton(code));
+          parent.appendChild(span);
+        }
       } else if (m[3] !== undefined) {
         const href = safeURL(m[4]);
         if (href) {
           const a = link(href, "");
-          inline(m[3], a);
+          inLink++;
+          try {
+            inline(m[3], a);
+          } finally {
+            inLink--;
+          }
           parent.appendChild(a);
         } else {
           parent.appendChild(document.createTextNode(m[0]));
@@ -148,7 +222,7 @@
         if (m[2]) code.dataset.lang = m[2];
         code.textContent = body.join("\n");
         pre.appendChild(code);
-        root.appendChild(pre);
+        root.appendChild(copyable(pre, code.textContent));
         continue;
       }
 
@@ -294,4 +368,6 @@
   }
 
   window.renderMarkdown = renderMarkdown;
+  window.copyButton = copyButton;
+  window.copyable = copyable;
 })();

@@ -1763,11 +1763,12 @@ function renderEvent(ev) {
   } else if (ev.type === "tool_result") {
     const tool = state.tools.get(ev.tool_use_id);
     const pre = h("pre", { class: ev.is_error ? "failed" : "", text: ev.content || (images.length ? "(image)" : "(no output)") });
+    const output = ev.content ? copyable(pre, ev.content) : pre;
     // Images a tool returned or wrote show under the tool, outside its
     // collapsed details.
     const gallery = images.length ? imageGallery(images) : null;
     if (!tool) {
-      const details = h("details", { class: "entry tool" }, h("summary", {}, h("span", { class: "tool-name", text: "Tool result" })), h("div", { class: "tool-body" }, pre));
+      const details = h("details", { class: "entry tool" }, h("summary", {}, h("span", { class: "tool-name", text: "Tool result" })), h("div", { class: "tool-body" }, output));
       where.appendChild(details);
       if (gallery) where.appendChild(gallery);
       return;
@@ -1775,7 +1776,7 @@ function renderEvent(ev) {
     tool.state.className = "tool-state " + (ev.is_error ? "failed" : "ok");
     tool.state.textContent = ev.is_error ? "failed" : "✓";
     tool.body.appendChild(h("span", { class: "label", text: ev.is_error ? "Error" : "Result" }));
-    tool.body.appendChild(pre);
+    tool.body.appendChild(output);
     if (gallery) tool.details.after(gallery);
   }
 }
@@ -1826,6 +1827,12 @@ function clip(s) {
   return s.length > maxShown ? s.slice(0, maxShown) + "\n… (truncated in the UI)" : s;
 }
 
+// codeBlock shows text (clipped) with a button that copies all of it.
+function codeBlock(text) {
+  text = String(text ?? "");
+  return copyable(h("pre", { text: clip(text) }), text);
+}
+
 function diff(oldText, newText) {
   const pre = h("pre");
   for (const l of clip(oldText).split("\n")) pre.appendChild(h("span", { class: "diff-del", text: "- " + l + "\n" }));
@@ -1839,7 +1846,7 @@ function toolInput(name, input, body) {
     case "Bash":
       if (input.description) body.appendChild(h("div", { class: "muted", text: input.description }));
       label("Command");
-      body.appendChild(h("pre", { text: clip(input.command) }));
+      body.appendChild(codeBlock(input.command));
       return;
     case "Edit":
       label(relPath(input.file_path) || "Edit");
@@ -1851,7 +1858,7 @@ function toolInput(name, input, body) {
       return;
     case "Write":
       label(relPath(input.file_path) || "Write");
-      body.appendChild(h("pre", { text: clip(input.content) }));
+      body.appendChild(codeBlock(input.content));
       return;
     case "TodoWrite":
       body.appendChild(
@@ -1867,11 +1874,11 @@ function toolInput(name, input, body) {
     case "Task":
     case "Agent":
       label("Prompt");
-      body.appendChild(h("pre", { text: clip(input.prompt) }));
+      body.appendChild(codeBlock(input.prompt));
       return;
     default:
       label("Input");
-      body.appendChild(h("pre", { text: clip(JSON.stringify(input, null, 2)) }));
+      body.appendChild(codeBlock(JSON.stringify(input, null, 2)));
   }
 }
 
