@@ -1503,7 +1503,7 @@ function renderQueue() {
           h("span", { class: "queued-badge", text: item.label }),
           item.canCancel ? h("button", { class: "small queue-cancel", type: "button", title: "Remove this message from the queue", onclick: () => cancelQueued(name, item.id), text: "Cancel" }) : null,
         ),
-        item.text,
+        window.renderCode(item.text),
         item.attachments.length ? h("ul", { class: "attachments" }, ...item.attachments.map((a) => attachmentChip(a, { url: attachmentURL(name, a.id) }))) : null,
       ),
     ),
@@ -1612,7 +1612,7 @@ function renderEntry(e) {
           "div",
           { class: "entry user-msg" },
           h("span", { class: "who", text: "You" }),
-          e.text,
+          window.renderCode(e.text),
           e.attachments && e.attachments.length
             ? h("ul", { class: "attachments" }, ...e.attachments.map((a) => attachmentChip(a, { url: attachmentURL(state.selected, a.id) })))
             : null,
