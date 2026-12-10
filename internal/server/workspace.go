@@ -58,6 +58,10 @@ type workspace struct {
 	// reference.
 	Image       string `json:"image,omitempty"`
 	SetupScript string `json:"setup_script,omitempty"`
+	// Docker says Mosso installs Docker Engine in the sandbox and keeps its
+	// daemon running in every session (see ensureDocker). Chosen at
+	// creation.
+	Docker bool `json:"docker,omitempty"`
 	// Instructions are the agent instructions added to every turn's
 	// system prompt (see workspacePrompt): the section's, or what the
 	// workspace was created with. Fixed at creation; empty for none.
@@ -68,8 +72,8 @@ type workspace struct {
 	// Guarded by Server.mu.
 	SectionID int64 `json:"section_id,omitempty"`
 	// Step says what the setup is doing while Status is "creating":
-	// "cloning", "setup" (the setup script runs) or "installing" (Claude
-	// Code and the worker).
+	// "cloning", "docker" (Docker is installed and started), "setup" (the
+	// setup script runs) or "installing" (Claude Code and the worker).
 	Step string `json:"step,omitempty"`
 	// SandboxState is "running", "stopped" (resumes on the next message),
 	// "gone" (deleted elsewhere or expired) or "terminated" (deleted by
@@ -158,6 +162,9 @@ type workspace struct {
 	sandboxState    string
 	follower        context.CancelFunc
 	interruptedTask string
+	// dockerSession is the sandbox session Docker was last made ready in
+	// (see ensureDocker). Guarded by Server.mu.
+	dockerSession string
 }
 
 // snapshotLocked returns a copy of ws with its current status.
@@ -382,8 +389,9 @@ func (s *Server) getWorkspace(w http.ResponseWriter, r *http.Request) {
 
 // createWorkspace provisions a persistent sandbox from the requested image
 // (or the default one, or the built-in runtime), clones the repository's
-// base branch into it, checks out a new working branch, runs the setup
-// script (the requested or default one, if any), installs Claude Code and
+// base branch into it, checks out a new working branch, sets up Docker (if
+// requested), runs the setup script (the requested or default one, if
+// any), installs Claude Code and
 // starts the Mosso worker. The workspace runs the requested Claude model,
 // or the default model. The sandbox is destroyed if any step fails,
 // including the setup script.
@@ -415,6 +423,8 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		Image        *string `json:"image"`
 		SetupScript  *string `json:"setup_script"`
 		Instructions *string `json:"instructions"`
+		// Docker asks for Docker Engine in the sandbox; off unless true.
+		Docker bool `json:"docker"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*(claude.MaxPromptBytes+maxSetupScriptBytes+maxInstructionsBytes))).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -550,6 +560,9 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	if script != "" {
 		budget += setupScriptTimeout
 	}
+	if req.Docker {
+		budget += dockerTimeout
+	}
 	ctx, cancel := context.WithTimeout(s.ctx, budget)
 	defer cancel()
 	// Persistent: the sandbox snapshots itself when a session stops and
@@ -568,6 +581,7 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		Model:        model,
 		Image:        image,
 		SetupScript:  script,
+		Docker:       req.Docker,
 		Instructions: instructions,
 		SectionID:    req.SectionID,
 		Sandbox:      *sb,
@@ -654,23 +668,36 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 			s.addEntry(ws.chat, chatEntry{Type: "notice", Text: "Could not fetch from GitHub on the Mosso server: " + err.Error() + " Mosso tries again before each message and when publishing."})
 		}
 	}()
-	// The setup script runs once, before anything else runs in the
-	// checkout. If it fails, the workspace is not created and the deferred
-	// cleanup destroys the sandbox.
-	if script != "" {
-		s.setStep(ws, "setup")
-		if err := s.runSetup(ctx, ws, sb.SessionID); err != nil {
-			log.Printf("workspace %s: setup script: %v", sb.Name, err)
-			cancel()
-			<-primed
-			_ = mirror.Close()
-			status := http.StatusBadGateway
-			if errors.Is(err, errSetupFailed) {
-				status = http.StatusUnprocessableEntity
+	// Docker, if enabled, then the setup script, which can use it. The
+	// script runs once, before anything else runs in the checkout. If
+	// either fails, the workspace is not created and the deferred cleanup
+	// destroys the sandbox.
+	setup := func() error {
+		if ws.Docker {
+			s.setStep(ws, "docker")
+			s.addEntry(ws.chat, chatEntry{Type: "notice", Text: "Installing and starting Docker…"})
+			if err := s.ensureDocker(ctx, ws, sb.SessionID); err != nil {
+				return err
 			}
-			writeError(w, status, err.Error()+"\nThe workspace was not created and its sandbox is destroyed.")
-			return
+			s.addEntry(ws.chat, chatEntry{Type: "notice", Text: "Docker is ready."})
 		}
+		if script != "" {
+			s.setStep(ws, "setup")
+			return s.runSetup(ctx, ws, sb.SessionID)
+		}
+		return nil
+	}
+	if err := setup(); err != nil {
+		log.Printf("workspace %s: setup: %v", sb.Name, err)
+		cancel()
+		<-primed
+		_ = mirror.Close()
+		status := http.StatusBadGateway
+		if errors.Is(err, errSetupFailed) || errors.Is(err, errDockerFailed) {
+			status = http.StatusUnprocessableEntity
+		}
+		writeError(w, status, err.Error()+"\nThe workspace was not created and its sandbox is destroyed.")
+		return
 	}
 	// Install Claude Code and start the worker now so the first message is
 	// quick. If either fails, the first message tries again.

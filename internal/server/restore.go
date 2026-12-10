@@ -193,6 +193,7 @@ func (s *Server) loadWorkspace(rec workspaceRecord) (*workspace, error) {
 		sandboxState: rec.SandboxState,
 		pushed:       rec.Pushed,
 		queuedPrompt: rec.QueuedPrompt,
+		Docker:       rec.Docker,
 		PullRequests: rec.PullRequests,
 		branches:     rec.Branches,
 		Queue:        rec.Queue,
@@ -384,7 +385,7 @@ func queuedEntry(c *chat) int {
 }
 
 // connect makes the workspace's sandbox usable: it resumes the sandbox if
-// its session has ended, makes sure the worker runs, and follows the
+// its session has ended, makes sure Docker (if enabled) and the worker run, and follows the
 // worker's events from where Mosso left off. It is safe to call often.
 func (s *Server) connect(ctx context.Context, ws *workspace) error {
 	s.mu.Lock()
@@ -402,6 +403,13 @@ func (s *Server) connect(ctx context.Context, ws *workspace) error {
 	s.mu.Lock()
 	session := ws.Sandbox.SessionID
 	s.mu.Unlock()
+	// Docker first, so it is ready before the worker, and so Claude, runs.
+	if err := s.ensureDocker(ctx, ws, session); err != nil {
+		if vercel.SessionOver(err) {
+			s.sessionEnded(ws, session)
+		}
+		return err
+	}
 	if _, err := s.ensureWorker(ctx, ws.Name, session); err != nil {
 		if vercel.SessionOver(err) {
 			s.sessionEnded(ws, session)
@@ -727,7 +735,7 @@ func (s *Server) saveLocked(ws *workspace) error {
 		workspaceState: workspaceState{
 			BaseSHA: ws.BaseSHA, Dir: ws.Dir, Sandbox: ws.Sandbox, ExpiresAt: ws.ExpiresAt, PullRequest: ws.PullRequest,
 			Pushed: ws.pushed, SessionID: ws.chat.sessionID, LastSeq: ws.lastSeq, TaskRunning: ws.taskRunning,
-			QueuedPrompt: ws.queuedPrompt, PullRequests: ws.PullRequests, Branches: ws.branches,
+			Docker: ws.Docker, QueuedPrompt: ws.queuedPrompt, PullRequests: ws.PullRequests, Branches: ws.branches,
 			Queue: ws.Queue, QueuePaused: ws.QueuePaused, Title: ws.Title,
 			Owned: ws.owned, OwnedTracked: true, ActiveAt: ws.chat.activeAt,
 		},

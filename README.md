@@ -22,7 +22,7 @@ It can work on a GitHub repository. **Connect GitHub once** from the web UI: Mos
 
 Each workspace runs Claude Code with the Claude model you pick when creating it (Fable, Opus, Sonnet or Haiku); the default model is set in the web UI and saved in the database. See [docs/models.md](docs/models.md).
 
-New workspaces can get a **custom sandbox environment**: a Bash **setup script** that runs once after the clone (install system packages, mise, languages and tools), and/or a **custom image** from Vercel Container Registry to boot the sandbox from. Both have defaults in the web UI's settings and can be changed per workspace. See [docs/sandbox-environment.md](docs/sandbox-environment.md).
+New workspaces can get a **custom sandbox environment**: a Bash **setup script** that runs once after the clone (install system packages, mise, languages and tools), and/or a **custom image** from Vercel Container Registry to boot the sandbox from. Both have defaults in the web UI's settings and can be changed per workspace. A workspace can also be created with **Docker** enabled: Mosso installs Docker Engine and keeps its daemon running across sandbox sessions. See [docs/sandbox-environment.md](docs/sandbox-environment.md).
 
 Workspaces are grouped into **sections** in the sidebar, Conductor-style: a section (say *Perx API*) has a repository, base branch, model, sandbox environment and **agent instructions** that new workspaces in it start from, and that you can change per workspace. The instructions are added to Claude's system prompt on every turn. Each workspace keeps the configuration it was created with, and can be moved between sections. See [docs/sections.md](docs/sections.md).
 

@@ -139,7 +139,8 @@
         <label>Setup script <span class="muted">(Bash, runs once after the clone)</span>
           <textarea id="create-setup" class="code-input" rows="6" spellcheck="false" autocapitalize="off" placeholder="# For example:&#10;curl https://mise.run | sh&#10;mise trust &amp;&amp; mise install"></textarea>
         </label>
-        <p class="muted small-text">Prefilled from the section, or the defaults from Settings without one; changes apply to this workspace only. A failing setup script stops the creation and destroys the sandbox.</p>
+        <label class="inline"><input id="create-docker" type="checkbox"> Enable Docker <span class="muted">(installs Docker Engine and keeps its daemon running; adds about a minute)</span></label>
+        <p class="muted small-text">The image and setup script are prefilled from the section, or the defaults from Settings without one; changes apply to this workspace only. A failing setup script or Docker setup stops the creation and destroys the sandbox.</p>
       </details>
       <p class="muted small-text">Mosso provisions a persistent sandbox (sessions of up to 45 minutes, resumed as needed), clones the base branch onto a new working branch, runs the setup script if there is one, and installs Claude Code and the Mosso worker. This takes about a minute plus the setup script; the workspace opens while it is set up, and Claude starts on your first message when it is ready, even if you close Mosso's page. The workspace keeps its model, image, setup script and instructions for its whole life, even if its section changes.</p>
       <p id="create-error" class="error-text hidden"></p>

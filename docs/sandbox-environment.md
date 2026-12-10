@@ -1,4 +1,4 @@
-# Sandbox environments: setup scripts and custom images
+# Sandbox environments: setup scripts, custom images and Docker
 
 By default, every workspace's sandbox runs Vercel's `node22` runtime
 (Amazon Linux 2023, with `dnf` and passwordless `sudo`), and Mosso installs
@@ -16,6 +16,10 @@ environment of new workspaces:
 Both have a default, set in the web UI and saved in Mosso's database, and
 both can be changed for one workspace when you create it. Leave both empty
 and workspaces are created exactly as before.
+
+A third, **Enable Docker**, is a checkbox chosen per workspace and off by
+default: Mosso installs Docker Engine in the sandbox and keeps its daemon
+running. See [Docker](#docker).
 
 ## Use it
 
@@ -135,6 +139,50 @@ mise trust && mise install
 npm ci
 ```
 
+## Docker
+
+Check **Enable Docker** under *Sandbox environment* in the **+ New** dialog
+(`"docker": true` in `POST /workspaces`) and Claude, the setup script and
+anything else in the sandbox can use `docker` (build images, run
+containers, `docker compose`) without `sudo`. It is off by default, has no
+default in Settings or sections, and is fixed for the workspace's life.
+
+Mosso runs one idempotent script in the sandbox, with the same steps every
+time, each skipped when already done:
+
+1. **Install Docker Engine**, if `dockerd` is missing: `dnf install docker`
+   on the built-in runtimes (Amazon Linux 2023), `apt-get install docker.io`
+   on Debian and Ubuntu images. An image with Docker already installed is
+   used as it is. No custom image is needed.
+2. **Start the daemon**, if none answers. A sandbox has no init system and
+   a session's processes end with it, so Mosso starts `dockerd` itself; its
+   log is `/var/log/dockerd.log` in the sandbox.
+3. **Wait until `docker info` works** for the sandbox's user, without
+   `sudo`. The daemon's socket belongs to that user's group.
+
+When it runs:
+
+- **When the workspace is created**, after the clone and before the setup
+  script, so the script can use Docker (`docker compose pull`, say).
+  Installing takes about a minute; the bar above the composer says so.
+- **In every new sandbox session**: when a stopped sandbox resumes and
+  after Mosso restarts, before the worker starts and so before Claude runs.
+  Docker Engine and its images, containers and volumes persist with the
+  sandbox's filesystem; only the daemon has to start, which takes a few
+  seconds. Containers that were running are stopped; start them again, or
+  create them with `--restart=always`.
+
+If it fails:
+
+- **While the workspace is created**, the workspace is not created and its
+  sandbox is destroyed, like a failing setup script. The error, with the
+  end of the script's output, is in the New workspace dialog or a banner.
+- **After a resume**, the message that needed the sandbox fails with the
+  same kind of error in the chat, and Claude does not start. The next
+  message, or **Resume**, tries again.
+
+Mosso gives the Docker setup up after 5 minutes.
+
 ## Custom images
 
 Set the image to a Vercel Container Registry reference. Mosso creates the
@@ -193,7 +241,8 @@ The defaults are saved in the `settings` table under `default_image` and
 `default_setup_script`. Each workspace's image and setup script are saved in
 the `image` and `setup_script` columns of the `workspaces` table (schema
 migration 3). Workspaces from before have neither, and ran `node22` with no
-setup. See [history.md](history.md).
+setup. Whether Docker is enabled is saved in the workspace's `state` JSON
+(`docker`), so it needed no migration. See [history.md](history.md).
 
 ### API
 
@@ -201,7 +250,7 @@ setup. See [history.md](history.md).
 | --- | --- |
 | `GET /settings` | Also returns `default_image`, `default_setup_script` (both `""` when unset) and `built_in_runtime` (`"node22"`). |
 | `POST /settings` | Accepts any of `default_model`, `default_image` and `default_setup_script`; omitted ones are unchanged, `""` clears the image or script. All are saved together or not at all. `400` for an invalid image reference, a script over 64 KiB or one with NUL bytes, or an empty body. |
-| `POST /workspaces` | Accepts `"image"` and `"setup_script"`. Omitted, the workspace gets the defaults; `""` asks for the built-in runtime or no script. `400` if invalid, checked before a sandbox is created. `422` if the setup script failed, `502` if it could not run (the error includes the end of its output); the sandbox is destroyed either way. |
-| `GET /workspaces`, `GET /workspaces/{name}` | Each workspace has `image` and `setup_script` when set, and `step` (`cloning`, `setup` or `installing`) while its status is `creating`. |
+| `POST /workspaces` | Accepts `"image"`, `"setup_script"` and `"docker"`. Omitted, the workspace gets the default image and script, and no Docker; `""` asks for the built-in runtime or no script, `"docker": true` for Docker. `400` if invalid, checked before a sandbox is created. `422` if the setup script or the Docker setup failed, `502` if it could not run (the error includes the end of its output); the sandbox is destroyed either way. |
+| `GET /workspaces`, `GET /workspaces/{name}` | Each workspace has `image` and `setup_script` when set, `docker` (`true`) when enabled, and `step` (`cloning`, `docker`, `setup` or `installing`) while its status is `creating`. |
 
 Chat entries of type `setup` carry the setup script's output, in order.
