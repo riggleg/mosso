@@ -143,3 +143,38 @@ test("code inside a link gets no copy button", () => {
   assert.strictEqual(root.find("a")[0].find("button").length, 0);
   assert.strictEqual(root.find("button").length, 1);
 });
+
+test("the user's message renders backtick code and keeps the rest as typed", async () => {
+  copied.length = 0;
+  const msg = "Run `go test ./...` on *this* branch, not my_other_branch:\n\n```sh\nmake worker\n\n# not a heading\n```\n- then push";
+  const root = window.renderCode(msg);
+  assert.deepStrictEqual(root.find("code").map((c) => c.textContent), ["go test ./...", "make worker\n\n# not a heading"]);
+  assert.strictEqual(root.find("pre").length, 1);
+  assert.strictEqual(root.find("code")[1].dataset.lang, "sh");
+  for (const tag of ["em", "strong", "ul", "h3", "a"]) assert.strictEqual(root.find(tag).length, 0, tag);
+  assert.strictEqual(root.childNodes[0].textContent, "Run ");
+  assert.strictEqual(root.childNodes[2].textContent, " on *this* branch, not my_other_branch:\n");
+  assert.strictEqual(root.childNodes[4].textContent, "- then push");
+  for (const b of root.find("button")) await click(b);
+  assert.deepStrictEqual(copied, ["go test ./...", "make worker\n\n# not a heading"]);
+});
+
+test("the user's stray backticks stay text", () => {
+  const plain = (s) => {
+    const root = window.renderCode(s);
+    assert.strictEqual(root.find("code").length, 0, s);
+    assert.strictEqual(root.textContent, s);
+  };
+  plain("a lone ` backtick");
+  plain("one ` here\n\nand one ` in the next paragraph");
+  plain("<b>not markup</b> & plain");
+  const root = window.renderCode("use ``a ` b`` and ```inline```");
+  assert.deepStrictEqual(root.find("code").map((c) => c.textContent), ["a ` b", "inline"]);
+  assert.strictEqual(root.find("pre").length, 0);
+});
+
+test("the user's unclosed code block runs to the end", () => {
+  const root = window.renderCode("see:\n```\nline 1\nline 2");
+  assert.strictEqual(root.find("pre").length, 1);
+  assert.strictEqual(root.find("code")[0].textContent, "line 1\nline 2");
+});

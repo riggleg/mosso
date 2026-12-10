@@ -140,17 +140,7 @@
     while ((m = re.exec(text)) !== null) {
       if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
       if (m[2] !== undefined) {
-        const c = el("code");
-        const code = m[2].replace(/^ (.*) $/, "$1");
-        c.textContent = code;
-        if (inLink) {
-          parent.appendChild(c);
-        } else {
-          const span = el("span", "code-copy");
-          span.appendChild(c);
-          span.appendChild(copyButton(code));
-          parent.appendChild(span);
-        }
+        codeSpan(m[2].replace(/^ (.*) $/, "$1"), parent);
       } else if (m[3] !== undefined) {
         const href = safeURL(m[4]);
         if (href) {
@@ -196,6 +186,76 @@
     return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
   }
 
+  // fenced builds the code block opened by lines[i], which matched fence as
+  // m, and returns it with the index of the line after its closing fence. An
+  // unclosed block runs to the end of the text.
+  function fenced(lines, i, m) {
+    const close = m[1];
+    const body = [];
+    i++;
+    while (i < lines.length && !(lines[i].trim().startsWith(close[0].repeat(close.length)) && lines[i].trim().replace(/[`~]/g, "") === "")) {
+      body.push(lines[i]);
+      i++;
+    }
+    const pre = el("pre");
+    const code = el("code");
+    if (m[2]) code.dataset.lang = m[2];
+    code.textContent = body.join("\n");
+    pre.appendChild(code);
+    return { node: copyable(pre, code.textContent), next: i + 1 };
+  }
+
+  function codeSpan(code, parent) {
+    const c = el("code");
+    c.textContent = code;
+    if (inLink) {
+      parent.appendChild(c);
+      return;
+    }
+    const span = el("span", "code-copy");
+    span.appendChild(c);
+    span.appendChild(copyButton(code));
+    parent.appendChild(span);
+  }
+
+  // A code span of renderCode: like Markdown's, but within one paragraph.
+  const codePattern = /(?<!`)(`+)(?!`)((?:(?!\n[ \t]*\n)[\s\S])*?[^`])\1(?!`)/g;
+
+  // renderCode renders the user's own message: `code` and ``` fenced blocks
+  // become code, and everything else stays the text they typed (the caller
+  // shows it with white-space: pre-wrap), so a "*" or "_" is never markup.
+  function renderCode(text) {
+    const root = document.createDocumentFragment();
+    const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+    let plain = [];
+    const flush = () => {
+      if (!plain.length) return;
+      const s = plain.join("\n");
+      plain = [];
+      let last = 0;
+      for (const m of s.matchAll(codePattern)) {
+        if (m.index > last) root.appendChild(document.createTextNode(s.slice(last, m.index)));
+        codeSpan(m[2].replace(/^ (.*) $/s, "$1"), root);
+        last = m.index + m[0].length;
+      }
+      if (last < s.length) root.appendChild(document.createTextNode(s.slice(last)));
+    };
+    let i = 0;
+    while (i < lines.length) {
+      const m = lines[i].match(fence);
+      if (!m) {
+        plain.push(lines[i++]);
+        continue;
+      }
+      flush();
+      const block = fenced(lines, i, m);
+      root.appendChild(block.node);
+      i = block.next;
+    }
+    flush();
+    return root;
+  }
+
   function render(text) {
     const root = document.createDocumentFragment();
     const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
@@ -209,20 +269,9 @@
 
       let m = line.match(fence);
       if (m) {
-        const close = m[1];
-        const body = [];
-        i++;
-        while (i < lines.length && !(lines[i].trim().startsWith(close[0].repeat(close.length)) && lines[i].trim().replace(/[`~]/g, "") === "")) {
-          body.push(lines[i]);
-          i++;
-        }
-        i++; // closing fence
-        const pre = el("pre");
-        const code = el("code");
-        if (m[2]) code.dataset.lang = m[2];
-        code.textContent = body.join("\n");
-        pre.appendChild(code);
-        root.appendChild(copyable(pre, code.textContent));
+        const block = fenced(lines, i, m);
+        root.appendChild(block.node);
+        i = block.next;
         continue;
       }
 
@@ -368,6 +417,7 @@
   }
 
   window.renderMarkdown = renderMarkdown;
+  window.renderCode = renderCode;
   window.copyButton = copyButton;
   window.copyable = copyable;
 })();

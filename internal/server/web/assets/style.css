@@ -210,6 +210,12 @@ dialog ol.steps ul { margin: 4px 0 0; padding-left: 18px; }
   overflow-wrap: anywhere; margin: 18px 0 12px;
 }
 .user-msg .who { display: block; font-size: 11.5px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
+/* Code in the user's own message (markdown.js renderCode). */
+.user-msg code { background: var(--bg); padding: 1px 4px; border-radius: 4px; }
+.user-msg pre { background: var(--bg); margin: 0; padding: 10px 34px 10px 12px; border-radius: 7px; overflow-x: auto; white-space: pre; }
+.user-msg pre code { background: none; padding: 0; }
+.user-msg .copyable { margin: 6px 0; }
+.user-msg .copyable > .copy-btn { background: var(--bg); }
 .md { overflow-wrap: anywhere; }
 .md > :first-child { margin-top: 0; }
 .md > :last-child { margin-bottom: 0; }
