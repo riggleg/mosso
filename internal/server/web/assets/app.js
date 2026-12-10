@@ -990,13 +990,19 @@ function renderSidebar() {
     // History and archived workspaces are not grouped, so they name
     // the section they belong to.
     const sec = past ? sectionName(w.section_id) : "";
+    // A link to the workspace's URL, so that Cmd/Ctrl-click, middle-click
+    // and the context menu open it in a new tab; a plain click selects it here.
     return h(
-      "button",
+      "a",
       {
-        type: "button",
+        href: "#" + encodeURIComponent(w.name),
         class: "ws-item" + (past ? " past" : "") + (w.name === state.selected ? " selected" : ""),
         title: (w.title ? `${w.title}\n` : "") + `${w.repo} (${w.name})\n${w.base} → ${w.branch}` + (sec ? `\nSection: ${sec}` : ""),
-        onclick: () => select(w.name),
+        onclick: (ev) => {
+          if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+          ev.preventDefault();
+          select(w.name);
+        },
       },
       h(
         "div",

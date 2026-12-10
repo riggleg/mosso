@@ -100,6 +100,9 @@ input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent-soft
   border-radius: 7px;
   padding: 8px 10px;
   margin-bottom: 2px;
+  color: var(--text);
+  text-decoration: none;
+  cursor: pointer;
 }
 .ws-item:hover:not(:disabled) { background: var(--bg-soft); }
 .ws-item.selected { background: var(--bg); border-color: var(--border); }
