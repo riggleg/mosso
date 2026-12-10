@@ -6,6 +6,17 @@
 
 const $ = (id) => document.getElementById(id);
 
+// Unsent composer text saved by reloadForNewBuild, restored once.
+function takeSavedDrafts() {
+  const saved = sessionStorage.getItem("mosso.drafts");
+  sessionStorage.removeItem("mosso.drafts");
+  try {
+    return new Map(JSON.parse(saved || "[]"));
+  } catch (e) {
+    return new Map();
+  }
+}
+
 const state = {
   workspaces: [],
   listError: null,
@@ -14,7 +25,7 @@ const state = {
   source: null, // EventSource for the selected workspace
   entries: [], // the selected workspace's chat log
   tools: new Map(), // tool_use_id -> {details, state, body, children}
-  drafts: new Map(), // workspace name -> unsent composer text
+  drafts: takeSavedDrafts(), // workspace name -> unsent composer text
   pending: new Map(), // workspace name -> attachments being composed
   sending: false,
   publishing: false,
@@ -71,6 +82,7 @@ async function api(method, path, body) {
   } catch (e) {
     throw new APIError(0, "Cannot reach the Mosso server. Is it still running?");
   }
+  if (method === "GET") checkBuild(res);
   if (res.status === 204) return null;
   let data = null;
   try {
@@ -80,6 +92,37 @@ async function api(method, path, body) {
   }
   if (!res.ok) throw new APIError(res.status, (data && data.error) || `HTTP ${res.status}`);
   return data;
+}
+
+// ---------- reload when the server is rebuilt ----------
+
+// Every response names the server's build (a hash of its binary, which
+// embeds this UI). When it changes, the server was rebuilt and restarted, so
+// the page reloads to pick up the new UI. Only GET responses are checked, so
+// a reload never interrupts the caller of a POST halfway.
+let loadedBuild = null;
+
+function checkBuild(res) {
+  const id = res.headers.get("X-Mosso-Build");
+  if (!id) return;
+  if (loadedBuild === null) loadedBuild = id;
+  else if (id !== loadedBuild) reloadForNewBuild();
+}
+
+function reloadForNewBuild() {
+  // Don't throw away what the user is in the middle of: an open dialog,
+  // attachments being composed, or a message or pull request being sent.
+  // The next poll tries again.
+  const busy =
+    document.querySelector("dialog[open]") || [...state.pending.values()].some((items) => items.length) || state.sending || state.publishing;
+  if (busy) {
+    showBanner("Mosso was updated. The page reloads when you finish what you are doing, or reload it now.");
+    return;
+  }
+  if (state.selected) state.drafts.set(state.selected, $("prompt").value);
+  const drafts = [...state.drafts].filter(([, text]) => text);
+  if (drafts.length) sessionStorage.setItem("mosso.drafts", JSON.stringify(drafts));
+  location.reload();
 }
 
 const wsPath = (name) => "/workspaces/" + encodeURIComponent(name);

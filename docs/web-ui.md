@@ -160,6 +160,14 @@ browser ──POST /workspaces/{name}/chat──▶ Mosso ──POST /messages (
   sends `Last-Event-ID` and receives only what it missed. The stream also
   sends the workspace (status, error, pull request) whenever it changes, and
   a keep-alive comment every 15 seconds.
+- **Reload after a rebuild.** Every response carries an `X-Mosso-Build`
+  header: a hash of the server's executable, which embeds the UI. The page
+  polls the workspace list every 5 seconds; when the header differs from the
+  one it loaded with (you pulled and ran `make run` again), it reloads
+  itself, keeping the open workspace and unsent composer text. Restarting
+  the same build does not reload. While a dialog is open, attachments are
+  being composed or a message or pull request is being sent, it shows a
+  banner instead and reloads once that is done.
 - **Busy workspaces.** Claude turns, publishes and setup share the existing
   per-sandbox lock, so a publish while Claude works is rejected with `409`.
   A message sent while Claude works is queued and sent when it finishes;

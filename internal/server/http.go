@@ -243,7 +243,7 @@ func (s *Server) Handler() http.Handler {
 	ui := webUI()
 	mux.Handle("GET /{$}", ui)
 	mux.Handle("GET /assets/", ui)
-	return localOnly(mux)
+	return localOnly(withBuildID(mux))
 }
 
 // CheckListenAddr rejects listen addresses that are not loopback. The server
