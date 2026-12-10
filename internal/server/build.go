@@ -11,10 +11,10 @@ import (
 	"time"
 )
 
-// buildHeader carries buildID on every response. The web UI remembers the
-// first value it sees and reloads the page when it changes, so a rebuilt
-// server (for example after git pull and make run) serves fresh UI code
-// without a manual refresh.
+// buildHeader carries buildID on every response. The web UI compares it
+// with the build written into the index.html it loaded (see webUI) and
+// reloads when they differ, so a rebuilt server (for example after git pull
+// and make run) serves fresh UI code without a manual refresh.
 const buildHeader = "X-Mosso-Build"
 
 // buildID identifies the running binary: a hash of the executable, which

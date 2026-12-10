@@ -6,17 +6,6 @@
 
 const $ = (id) => document.getElementById(id);
 
-// Unsent composer text saved by reloadForNewBuild, restored once.
-function takeSavedDrafts() {
-  const saved = sessionStorage.getItem("mosso.drafts");
-  sessionStorage.removeItem("mosso.drafts");
-  try {
-    return new Map(JSON.parse(saved || "[]"));
-  } catch (e) {
-    return new Map();
-  }
-}
-
 const state = {
   workspaces: [],
   listError: null,
@@ -25,7 +14,7 @@ const state = {
   source: null, // EventSource for the selected workspace
   entries: [], // the selected workspace's chat log
   tools: new Map(), // tool_use_id -> {details, state, body, children}
-  drafts: takeSavedDrafts(), // workspace name -> unsent composer text
+  drafts: Build.takeDrafts(sessionStorage), // workspace name -> unsent composer text
   pending: new Map(), // workspace name -> attachments being composed
   sending: false,
   publishing: false,
@@ -71,6 +60,17 @@ class APIError extends Error {
 }
 
 async function api(method, path, body) {
+  // Mutating requests hold off a reload for a new build until they finish.
+  const mutating = method !== "GET" && method !== "HEAD";
+  if (mutating) build.begin();
+  try {
+    return await request(method, path, body);
+  } finally {
+    if (mutating) build.end();
+  }
+}
+
+async function request(method, path, body) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
@@ -82,7 +82,7 @@ async function api(method, path, body) {
   } catch (e) {
     throw new APIError(0, "Cannot reach the Mosso server. Is it still running?");
   }
-  if (method === "GET") checkBuild(res);
+  build.seen(res.headers.get("X-Mosso-Build"));
   if (res.status === 204) return null;
   let data = null;
   try {
@@ -96,33 +96,23 @@ async function api(method, path, body) {
 
 // ---------- reload when the server is rebuilt ----------
 
-// Every response names the server's build (a hash of its binary, which
-// embeds this UI). When it changes, the server was rebuilt and restarted, so
-// the page reloads to pick up the new UI. Only GET responses are checked, so
-// a reload never interrupts the caller of a POST halfway.
-let loadedBuild = null;
+// The build this page was served by, written into index.html by the server
+// (a hash of its binary, which embeds this UI). When responses name another
+// build, the server was rebuilt and restarted, and the page reloads to pick
+// up the new UI: after a poll of the workspace list, once no mutating
+// request is in flight and the user is not in the middle of something.
+const build = Build.watcher(document.querySelector('meta[name="mosso-build"]').content);
 
-function checkBuild(res) {
-  const id = res.headers.get("X-Mosso-Build");
-  if (!id) return;
-  if (loadedBuild === null) loadedBuild = id;
-  else if (id !== loadedBuild) reloadForNewBuild();
-}
-
-function reloadForNewBuild() {
-  // Don't throw away what the user is in the middle of: an open dialog,
-  // attachments being composed, or a message or pull request being sent.
-  // The next poll tries again.
-  const busy =
-    document.querySelector("dialog[open]") || [...state.pending.values()].some((items) => items.length) || state.sending || state.publishing;
-  if (busy) {
+function reloadIfRebuilt() {
+  const busy = !!document.querySelector("dialog[open]") || [...state.pending.values()].some((items) => items.length);
+  const action = build.decide(busy);
+  if (action === "wait") {
     showBanner("Mosso was updated. The page reloads when you finish what you are doing, or reload it now.");
-    return;
+  } else if (action === "reload") {
+    if (state.selected) state.drafts.set(state.selected, $("prompt").value);
+    Build.saveDrafts(sessionStorage, state.drafts);
+    location.reload();
   }
-  if (state.selected) state.drafts.set(state.selected, $("prompt").value);
-  const drafts = [...state.drafts].filter(([, text]) => text);
-  if (drafts.length) sessionStorage.setItem("mosso.drafts", JSON.stringify(drafts));
-  location.reload();
 }
 
 const wsPath = (name) => "/workspaces/" + encodeURIComponent(name);
@@ -1015,6 +1005,7 @@ async function refreshList() {
   const cur = state.workspaces.find((w) => w.name === state.selected);
   if (cur) state.ws = cur;
   render();
+  reloadIfRebuilt();
 }
 
 function renderSidebar() {

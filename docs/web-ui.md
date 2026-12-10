@@ -160,14 +160,17 @@ browser ──POST /workspaces/{name}/chat──▶ Mosso ──POST /messages (
   sends `Last-Event-ID` and receives only what it missed. The stream also
   sends the workspace (status, error, pull request) whenever it changes, and
   a keep-alive comment every 15 seconds.
-- **Reload after a rebuild.** Every response carries an `X-Mosso-Build`
-  header: a hash of the server's executable, which embeds the UI. The page
-  polls the workspace list every 5 seconds; when the header differs from the
-  one it loaded with (you pulled and ran `make run` again), it reloads
-  itself, keeping the open workspace and unsent composer text. Restarting
-  the same build does not reload. While a dialog is open, attachments are
-  being composed or a message or pull request is being sent, it shows a
-  banner instead and reloads once that is done.
+- **Reload after a rebuild.** The server hashes its executable, which
+  embeds the UI, writes that build ID into the `index.html` it serves and
+  sends it on every response as `X-Mosso-Build`. The page polls the
+  workspace list every 5 seconds; when a response names a build other than
+  the one the page was loaded from (you pulled and ran `make run` again), it
+  reloads itself, keeping the open workspace and unsent composer text.
+  Restarting the same build does not reload. The reload waits, with a
+  banner, while a mutating API request is in flight (every `POST`, `PATCH`,
+  `PUT` and `DELETE` through the UI's request helper is counted), a dialog
+  is open or attachments are being composed. The logic is in
+  `assets/build.js`, tested by `webtest/build.test.js`.
 - **Busy workspaces.** Claude turns, publishes and setup share the existing
   per-sandbox lock, so a publish while Claude works is rejected with `409`.
   A message sent while Claude works is queued and sent when it finishes;
