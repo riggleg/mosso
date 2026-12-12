@@ -12,7 +12,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/riggleg/mosso/internal/claude"
 	"github.com/riggleg/mosso/internal/github"
 )
 
@@ -123,7 +122,7 @@ func (req sectionRequest) apply(sec *section) error {
 	}
 	if req.Model != nil {
 		out.Model = *req.Model
-		if out.Model != "" && !claude.KnownModel(out.Model) {
+		if out.Model != "" && !knownModel(out.Model) {
 			return errors.New("model must be one of the models GET /settings lists, or empty for the default model")
 		}
 	}

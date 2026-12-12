@@ -89,6 +89,9 @@ type Server struct {
 	// reading, so none of them sees or leaves a connection half made or
 	// half revoked. Lock it before mu, never after.
 	connMu sync.RWMutex
+	// codexAuthMu orders taking refreshed Codex logins from workers,
+	// storing them and loading the login for a turn (see agents.go).
+	codexAuthMu sync.Mutex
 	// oauthClientMu lets one change of an OAuth client entered in
 	// Settings happen at a time (see integration_client.go).
 	oauthClientMu sync.Mutex
@@ -107,9 +110,10 @@ type Server struct {
 	sandboxes map[string]vercel.Sandbox
 	creating  int  // creates in flight, counted against maxSandboxes
 	closed    bool // set by Shutdown; later creates are destroyed immediately
-	// Per-sandbox state, keyed by sandbox name.
-	claudeInstalled map[string]bool
-	busy            map[string]bool // a Claude turn, clone or publish is running
+	// Per-sandbox state. installed has the agents installed in a sandbox's
+	// current session (see installKey); busy is keyed by sandbox name.
+	installed map[string]bool
+	busy      map[string]bool // a Claude turn, clone or publish is running
 	// workspaces includes the terminated ones, kept as history.
 	workspaces map[string]*workspace
 	// defaultModel is the Claude model new workspaces run unless the
@@ -160,7 +164,7 @@ func New(client *vercel.Client) *Server {
 		approvalTimeout: approvalTimeout,
 		workerBinary:    worker.Binary,
 		sandboxes:       map[string]vercel.Sandbox{},
-		claudeInstalled: map[string]bool{},
+		installed:       map[string]bool{},
 		busy:            map[string]bool{},
 		workspaces:      map[string]*workspace{},
 		defaultModel:    claude.DefaultModel,
@@ -186,6 +190,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /sandboxes/{name}", s.requireVercel(s.destroySandbox))
 	mux.HandleFunc("GET /vercel/auth", s.vercelAuthStatus)
 	mux.HandleFunc("GET /claude/auth", s.claudeAuthStatus)
+	mux.HandleFunc("GET /codex/auth", s.codexAuthStatus)
 	mux.HandleFunc("POST /sandboxes/{name}/claude/messages", s.requireVercel(s.claudeMessage))
 	mux.HandleFunc("GET /github/auth", s.githubAuthStatus)
 	mux.HandleFunc("POST /github/auth", s.githubConnect)
@@ -523,7 +528,7 @@ func (s *Server) terminateUnsaved(w http.ResponseWriter, name string, err error)
 // Call with s.mu held.
 func (s *Server) terminateLocked(ws *workspace) error {
 	delete(s.sandboxes, ws.Name)
-	delete(s.claudeInstalled, ws.Name)
+	s.forgetInstallsLocked(ws.Name)
 	if ws.follower != nil {
 		ws.follower()
 		ws.follower = nil
@@ -607,7 +612,7 @@ func (s *Server) forget(name string) {
 
 func (s *Server) forgetLocked(name string) {
 	delete(s.sandboxes, name)
-	delete(s.claudeInstalled, name)
+	s.forgetInstallsLocked(name)
 	s.dropWorkspaceLocked(name)
 }
 

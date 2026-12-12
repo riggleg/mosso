@@ -17,14 +17,15 @@ import (
 	"time"
 
 	"github.com/riggleg/mosso/internal/claude"
+	"github.com/riggleg/mosso/internal/codex"
 )
 
 // Version identifies the worker protocol. 2 added Mosso's tools (calls.go,
 // mcp.go), 3 the image store (images.go), 4 message keys (Message.Key), 5
 // github_push's force argument (tools.go), 6 the Google tools
-// (tools_google.go); the server replaces an idle
-// worker of another version.
-const Version = "6"
+// (tools_google.go), 7 the Codex agent (Message.Agent, POST /codex/auth);
+// the server replaces an idle worker of another version.
+const Version = "7"
 
 // followPing is how often a followed event stream sends a heartbeat.
 const followPing = 15 * time.Second
@@ -32,14 +33,18 @@ const followPing = 15 * time.Second
 // maxMessageBytes bounds the body of POST /messages.
 const maxMessageBytes = 1 << 20
 
-// Runner runs one Claude Code turn for msg, emitting events as they
-// happen, and returns the final turn. Cancelling ctx must stop it.
+// Runner runs one agent turn for msg, emitting events as they happen, and
+// returns the final turn. Cancelling ctx must stop it. It is the common
+// interface of the agents the worker runs: runClaude (Claude Code) and
+// runCodex (the Codex CLI) both report their activity as claude.Events
+// and end with a claude.Turn.
 type Runner func(ctx context.Context, msg Message, emit func(Event)) (*claude.Turn, error)
 
 // Server is the worker's HTTP API and task runner.
 type Server struct {
 	log        *Log
 	claudePath string
+	codexPath  string
 	run        Runner
 	// mcp is the command that runs the worker's MCP server, which Claude
 	// Code starts to reach Mosso's tools; nil offers no tools.
@@ -52,6 +57,10 @@ type Server struct {
 	mu    sync.Mutex
 	cur   *task            // running task, if any
 	calls map[string]*call // tool calls in flight, by ID
+	// codexAuth is the ChatGPT login Codex refreshed during a task, until
+	// the server takes it (see codex.go).
+	codexAuth     codex.Auth
+	codexAuthFile string
 }
 
 // task is one message being worked on.
@@ -70,12 +79,23 @@ type task struct {
 // while Claude Code worked), that task is marked interrupted now, so the
 // server can tell the user and nothing waits for a result that never comes.
 func New(l *Log, claudePath string) *Server {
-	s := &Server{log: l, claudePath: claudePath, pickupTimeout: DefaultPickupTimeout, callTimeout: DefaultCallTimeout}
-	s.run = s.runClaude
+	s := &Server{log: l, claudePath: claudePath, codexPath: DefaultCodexPath(), pickupTimeout: DefaultPickupTimeout, callTimeout: DefaultCallTimeout}
+	s.run = s.runAgent
 	s.markOpenCalls()
 	s.markInterrupted()
 	return s
 }
+
+// runAgent runs the turn with the agent the message is for.
+func (s *Server) runAgent(ctx context.Context, msg Message, emit func(Event)) (*claude.Turn, error) {
+	if msg.Agent == AgentCodex {
+		return s.runCodex(ctx, msg, emit)
+	}
+	return s.runClaude(ctx, msg, emit)
+}
+
+// SetCodexPath sets where the codex binary is.
+func (s *Server) SetCodexPath(path string) { s.codexPath = path }
 
 // SetRunner replaces how tasks are run, for tests.
 func (s *Server) SetRunner(r Runner) { s.run = r }
@@ -135,6 +155,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /tools/calls", s.toolCall)
 	mux.HandleFunc("POST /tools/calls/{id}/start", s.startCall)
 	mux.HandleFunc("POST /tools/calls/{id}/result", s.callResult)
+	mux.HandleFunc("POST /codex/auth", s.takeCodexAuth)
 	return mux
 }
 
@@ -222,6 +243,9 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		return
 	case msg.Model != "" && !claude.ValidModelID(msg.Model):
 		writeError(w, http.StatusBadRequest, "invalid model")
+		return
+	case msg.Agent != "" && msg.Agent != AgentClaude && msg.Agent != AgentCodex:
+		writeError(w, http.StatusBadRequest, "unknown agent")
 		return
 	case msg.Token == "":
 		writeError(w, http.StatusBadRequest, "token is required")

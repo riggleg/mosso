@@ -376,6 +376,7 @@ type testWorkspace struct {
 	Branch      string `json:"branch"`
 	Title       string `json:"title"`
 	Dir         string `json:"dir"`
+	Agent       string `json:"agent"`
 	Model       string `json:"model"`
 	Status      string `json:"status"`
 	PullRequest *struct {

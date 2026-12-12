@@ -1,7 +1,9 @@
 # Remote worker, persistent workspaces and reconnection
 
-Claude Code runs independently inside each workspace's Vercel Sandbox, under
-a small Mosso **worker** process. The local Mosso server submits messages to
+Claude Code (or, in a Codex workspace, the Codex CLI; see
+[codex.md](codex.md)) runs independently inside each workspace's Vercel
+Sandbox, under a small Mosso **worker** process. Below, "Claude" stands for
+either agent. The local Mosso server submits messages to
 the worker and reads back what Claude did, by sequence number. So you can
 start a task, close the laptop or stop Mosso, let Claude finish in the
 sandbox, start Mosso later and read everything that happened. Workspaces are
@@ -181,8 +183,9 @@ token) travel in the command's environment, never in its arguments.
 | --- | --- |
 | `GET /status` | `{"state":"idle"\|"running","seq":N,"session_id":"…","task_id":"…","started_at":"…","version":"2","pid":…,"pending_calls":["call_…"]}` |
 | `GET /events?after=N[&follow=1]` | The events with a sequence number greater than N, one JSON object per line. With `follow`, the stream stays open, sends new events as they are recorded and a `{"type":"ping"}` line every 15 s. |
-| `POST /messages` | `{"text","attachments","prompt","session_id","dir","system_prompt","model","token","key"}`. `model`, if set, is passed to `claude --model`. Records the `user` event (with the `key`, if any) and starts Claude Code. `202 {"task_id","seq"}`; `409` if a task is running. A message whose `key` is already in the log is not run again: `200 {"task_id","seq","duplicate":true,"end_seq":…}` names the task that has it (`end_seq` is its terminal event, absent while it runs) (Mosso keys queued messages; see [queue.md](queue.md)). |
+| `POST /messages` | `{"agent","text","attachments","prompt","session_id","dir","system_prompt","model","token","key"}`. `agent` is `claude` (also when absent) or `codex` ([codex.md](codex.md)); `token` is that agent's credential. `model`, if set, is passed to `claude --model` or `codex exec --model`. Records the `user` event (with the `key`, if any) and starts Claude Code. `202 {"task_id","seq"}`; `409` if a task is running. A message whose `key` is already in the log is not run again: `200 {"task_id","seq","duplicate":true,"end_seq":…}` names the task that has it (`end_seq` is its terminal event, absent while it runs) (Mosso keys queued messages; see [queue.md](queue.md)). |
 | `POST /stop` | Interrupts the running task (`202`); `409` if idle. |
+| `POST /codex/auth` | The ChatGPT login Codex refreshed during a task, `{"auth": "…"}`, handed over once; `204` if there is none ([codex.md](codex.md#the-chatgpt-login)). |
 | `POST /tools/calls`, `POST /tools/calls/{id}/start`, `POST /tools/calls/{id}/result` | Claude's calls of Mosso's GitHub tools, relayed from the worker's MCP server (`mosso-worker mcp`) to the Mosso server and back; see [agent-github.md](agent-github.md#how-a-call-travels). |
 
 Events: `{"seq","time","type","task_id",…}` with `type` one of `user`
@@ -195,7 +198,7 @@ same shape as in [claude-code.md](claude-code.md)), `result` (`result`,
 A `claude` event's `images` lists the images it shows, as references into
 `images/` (`id`, `type`, `size`, `name`, `path`, `ref`), never their bytes.
 
-The worker reports protocol `version` 6 (3 added the image store, 4 message keys, 5 `github_push`'s force argument, 6 the Google tools). When Mosso finds an idle worker of
+The worker reports protocol `version` 7 (3 added the image store, 4 message keys, 5 `github_push`'s force argument, 6 the Google tools, 7 the Codex agent). When Mosso finds an idle worker of
 another version in a sandbox (started by an earlier Mosso), it stops it and
 starts its own, over the same event log.
 

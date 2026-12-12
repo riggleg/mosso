@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -69,28 +68,6 @@ func (s *Server) loadClaudeToken(w http.ResponseWriter, r *http.Request) (claude
 	return token, true
 }
 
-// ensureClaude installs Claude Code in the sandbox unless Mosso already has.
-func (s *Server) ensureClaude(ctx context.Context, name, sandboxSession string) error {
-	s.mu.Lock()
-	installed := s.claudeInstalled[name]
-	s.mu.Unlock()
-	if installed {
-		return nil
-	}
-	version, err := claude.Install(ctx, s.vercel, sandboxSession)
-	if err != nil {
-		log.Printf("install claude code in sandbox %s: %v", name, err)
-		return err
-	}
-	s.mu.Lock()
-	if _, live := s.sandboxes[name]; live {
-		s.claudeInstalled[name] = true
-	}
-	s.mu.Unlock()
-	log.Printf("installed %s in sandbox %s", version, name)
-	return nil
-}
-
 // claudeMessage sends one prompt to Claude Code in a sandbox, installing the
 // CLI first if needed, and returns the turn once Claude has finished. If the
 // client disconnects, the turn is stopped.
@@ -118,7 +95,7 @@ func (s *Server) claudeMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.release(sb.Name)
-	if err := s.ensureClaude(r.Context(), sb.Name, sb.SessionID); err != nil {
+	if err := s.ensureAgent(r.Context(), sb.Name, sb.SessionID, agentClaude); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -136,8 +113,8 @@ func (s *Server) claudeMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, turn)
 }
 
-// workspaceClaudeMessage runs a Claude Code turn in the workspace checkout
-// and waits for it, like claudeMessage. The turn is recorded in the
+// workspaceClaudeMessage runs a turn of the workspace's agent (Claude Code
+// or Codex) in the workspace checkout and waits for it, like claudeMessage. The turn is recorded in the
 // workspace's chat, so the web UI shows it too. The GitHub token is not
 // available to Claude. If the client disconnects, the turn is stopped.
 func (s *Server) workspaceClaudeMessage(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +126,7 @@ func (s *Server) workspaceClaudeMessage(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	token, ok := s.loadClaudeToken(w, r)
+	token, ok := s.loadCredential(w, r, agentOf(ws.Agent))
 	if !ok {
 		return
 	}

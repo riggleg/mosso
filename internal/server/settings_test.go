@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/riggleg/mosso/internal/claude"
+	"github.com/riggleg/mosso/internal/codex"
 )
 
 func getSettings(t *testing.T, h http.Handler) settings {
@@ -45,7 +46,7 @@ func TestWorkspaceModelSelection(t *testing.T) {
 	h := srv.Handler()
 
 	s := getSettings(t, h)
-	if s.DefaultModel != claude.DefaultModel || len(s.Models) != len(claude.Models) || !claude.KnownModel(claude.DefaultModel) {
+	if s.DefaultModel != claude.DefaultModel || len(s.Models) != len(claude.Models)+len(codex.Models) || len(s.Agents) != 2 || !claude.KnownModel(claude.DefaultModel) {
 		t.Fatalf("settings = %+v", s)
 	}
 
