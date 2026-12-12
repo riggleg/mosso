@@ -127,8 +127,18 @@ type Status struct {
 	PendingCalls []string `json:"pending_calls,omitempty"`
 }
 
-// Message is the body of POST /messages: one prompt for Claude Code.
+// Agents a message can be for.
+const (
+	AgentClaude = "claude"
+	AgentCodex  = "codex"
+)
+
+// Message is the body of POST /messages: one prompt for the workspace's
+// agent.
 type Message struct {
+	// Agent is the agent CLI that runs the message: AgentClaude (also
+	// when empty, as before agents could be chosen) or AgentCodex.
+	Agent string `json:"agent,omitempty"`
 	// Text is what the user typed; it is recorded as the user event.
 	Text        string          `json:"text"`
 	Attachments json.RawMessage `json:"attachments,omitempty"`
@@ -140,11 +150,14 @@ type Message struct {
 	// Dir is the absolute working directory for Claude Code.
 	Dir          string `json:"dir"`
 	SystemPrompt string `json:"system_prompt,omitempty"`
-	// Model is the Claude model to run (claude --model); empty uses
-	// Claude Code's default.
+	// Model is the model to run (claude --model, codex --model); empty
+	// uses the agent's default.
 	Model string `json:"model,omitempty"`
-	// Token is the Claude Code OAuth token for this task. The worker
-	// holds it in memory for the task only and never writes it to disk.
+	// Token is the agent's credential for this task: Claude Code's OAuth
+	// token, or the content of Codex's auth.json (a ChatGPT login). The
+	// worker holds it in memory for the task only. It never writes the
+	// Claude token to disk; Codex reads its login from auth.json, which
+	// exists only while Codex runs (see codex.go).
 	Token string `json:"token"`
 	// Key, if set, makes sending the message idempotent: the worker runs
 	// a message with a given key once, however often it is sent (see

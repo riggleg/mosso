@@ -1,4 +1,5 @@
-// Command mosso-worker runs inside a Vercel Sandbox. It runs Claude Code on
+// Command mosso-worker runs inside a Vercel Sandbox. It runs Claude Code or
+// the Codex CLI on
 // behalf of the Mosso server, records everything to a durable event log in
 // the sandbox, and answers the server's polls on a loopback HTTP API. With
 // the "mcp" argument, it is instead the MCP server through which Claude
@@ -27,9 +28,13 @@ func main() {
 	state := flag.String("state", worker.DefaultStateDir, "directory for the event log")
 	listen := flag.String("listen", "127.0.0.1:"+strconv.Itoa(worker.DefaultPort), "loopback address of the worker API")
 	claudePath := flag.String("claude", "", "path of the claude binary (default $HOME/.local/bin/claude)")
+	codexPath := flag.String("codex", "", "path of the codex binary (default $HOME/.local/bin/codex)")
 	flag.Parse()
 	if *claudePath == "" {
 		*claudePath = worker.DefaultClaudePath()
+	}
+	if *codexPath == "" {
+		*codexPath = worker.DefaultCodexPath()
 	}
 	log.SetFlags(log.LstdFlags | log.LUTC)
 
@@ -39,6 +44,8 @@ func main() {
 	}
 	defer l.Close()
 	srv := worker.New(l, *claudePath)
+	srv.SetCodexPath(*codexPath)
+	srv.SetCodexAuthFile(filepath.Join(*state, "codex-auth.json"))
 	// Images Claude shows are kept in the state directory; files are read
 	// from the workspace (and attachments) and the temporary directory.
 	tmp := os.TempDir()

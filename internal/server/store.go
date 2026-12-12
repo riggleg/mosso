@@ -109,8 +109,12 @@ type workspaceState struct {
 	// Pushed is the working branch head Mosso last pushed, so a rebased
 	// branch can still be force-pushed after a restart.
 	Pushed string `json:"pushed,omitempty"`
-	// SessionID is the Claude Code session follow-ups resume.
+	// SessionID is the agent's session follow-ups resume: a Claude Code
+	// session or a Codex thread. (The JSON name predates Codex.)
 	SessionID string `json:"claude_session_id,omitempty"`
+	// Agent is the workspace's agent (see workspace.Agent); empty for
+	// Claude Code, as for workspaces from before agents could be chosen.
+	Agent string `json:"agent,omitempty"`
 	// LastSeq is the last worker event applied to the chat; TaskRunning
 	// says whether a Claude task was in flight, so a restart knows it
 	// may have missed events.

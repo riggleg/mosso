@@ -121,11 +121,14 @@
         <input id="create-base" list="branch-options" placeholder="default branch" spellcheck="false" autocapitalize="off">
         <datalist id="branch-options"></datalist>
       </label>
+      <label>Agent
+        <select id="create-agent"></select>
+      </label>
       <label>Model
         <select id="create-model"></select>
       </label>
       <label>First message <span class="muted">(optional)</span>
-        <textarea id="create-prompt" rows="4" placeholder="What should Claude work on? It starts as soon as the workspace is ready."></textarea>
+        <textarea id="create-prompt" rows="4" placeholder="What should the agent work on? It starts as soon as the workspace is ready."></textarea>
       </label>
       <details id="create-instr" class="env-section">
         <summary>Agent instructions <span id="create-instr-summary" class="muted"></span></summary>
@@ -143,7 +146,7 @@
         </label>
         <p class="muted small-text">Prefilled from the section, or the defaults from Settings without one; changes apply to this workspace only. A failing setup script stops the creation and destroys the sandbox.</p>
       </details>
-      <p class="muted small-text">Mosso provisions a persistent sandbox (sessions of up to 45 minutes, resumed as needed), clones the base branch onto a new working branch, runs the setup script if there is one, and installs Claude Code and the Mosso worker. This takes about a minute plus the setup script; the workspace opens while it is set up, and Claude starts on your first message when it is ready, even if you close Mosso's page. The workspace keeps its model, image, setup script and instructions for its whole life, even if its section changes.</p>
+      <p class="muted small-text">Mosso provisions a persistent sandbox (sessions of up to 45 minutes, resumed as needed), clones the base branch onto a new working branch, runs the setup script if there is one, and installs the agent (Claude Code or Codex) and the Mosso worker. This takes about a minute plus the setup script; the workspace opens while it is set up, and the agent starts on your first message when it is ready, even if you close Mosso's page. The workspace keeps its agent, model, image, setup script and instructions for its whole life, even if its section changes.</p>
       <p id="create-error" class="error-text hidden"></p>
       <div class="dialog-actions">
         <button id="create-cancel" type="button">Cancel</button>
@@ -175,7 +178,7 @@
     <form id="settings-form">
       <h2>Settings</h2>
       <h3>Defaults for new workspaces</h3>
-      <label>Claude model
+      <label>Model <span class="muted">(its agent, Claude Code or Codex, is the default agent)</span>
         <select id="settings-model"></select>
       </label>
       <label>Sandbox image <span class="muted">(optional)</span>

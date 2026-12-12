@@ -8,18 +8,19 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/riggleg/mosso/internal/claude"
 	"github.com/riggleg/mosso/internal/vercel"
 )
 
 // settings is the body of GET and POST /settings: what can be configured
 // from the web UI, plus the choices for it.
 type settings struct {
-	// DefaultModel is the Claude model new workspaces run unless created
-	// with another.
+	// DefaultModel is the model new workspaces run unless created with
+	// another; its agent is the default agent.
 	DefaultModel string `json:"default_model"`
-	// Models are the models a workspace can run.
-	Models []claude.Model `json:"models"`
+	// Models are the models a workspace can run, each with its agent.
+	Models []modelInfo `json:"models"`
+	// Agents are the agents a workspace can run.
+	Agents []agentInfo `json:"agents"`
 	// DefaultImage is the Vercel Container Registry image new workspaces'
 	// sandboxes boot from unless created with another; empty uses Mosso's
 	// built-in runtime (BuiltInRuntime).
@@ -41,7 +42,7 @@ func (s *Server) currentSettings() settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return settings{
-		DefaultModel: s.defaultModel, Models: claude.Models,
+		DefaultModel: s.defaultModel, Models: allModels(), Agents: agents,
 		DefaultImage: s.defaultImage, DefaultSetupScript: s.defaultSetupScript,
 		BuiltInRuntime: vercel.DefaultRuntime, DefaultSectionID: s.defaultSection,
 	}
@@ -75,7 +76,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	changes := map[string]string{}
 	if req.DefaultModel != nil {
-		if !claude.KnownModel(*req.DefaultModel) {
+		if !knownModel(*req.DefaultModel) {
 			writeError(w, http.StatusBadRequest, "default_model must be one of the models GET /settings lists")
 			return
 		}

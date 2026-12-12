@@ -2,13 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/riggleg/mosso/internal/codex"
 	"github.com/riggleg/mosso/internal/github"
+	"github.com/riggleg/mosso/internal/integration"
 )
 
 // TestSaveCheckedGitHubToken: `mosso auth github` saves a token only after
@@ -77,5 +84,44 @@ func TestSaveCheckedGitHubToken(t *testing.T) {
 				t.Fatal("the error includes the token")
 			}
 		})
+	}
+}
+
+// TestAuthCodex: `mosso auth codex` runs `codex login` with a temporary
+// CODEX_HOME and file storage, and stores the login it wrote in Mosso's
+// secret store; the temporary copy is gone afterwards.
+func TestAuthCodex(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("would use the real Keychain")
+	}
+	bin, data := t.TempDir(), t.TempDir()
+	const login = `{"OPENAI_API_KEY":null,"tokens":{"id_token":"id-1","access_token":"access-1","refresh_token":"refresh-1","account_id":"a"},"last_refresh":"2026-12-01T00:00:00Z"}`
+	fake := "#!/bin/sh\n" +
+		`[ "$*" = '-c cli_auth_credentials_store="file" login --device-auth' ] || { echo "args: $*" >&2; exit 1; }` + "\n" +
+		`echo "$CODEX_HOME" > "` + bin + `/home"` + "\n" +
+		`printf '%s' '` + login + `' > "$CODEX_HOME/auth.json"` + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MOSSO_DATA_DIR", data)
+	t.Setenv("MOSSO_DB_PATH", "")
+	t.Setenv(integration.EnvSecretsKey, base64.StdEncoding.EncodeToString(key))
+
+	if err := runAuth(context.Background(), []string{"codex", "--device-auth"}); err != nil {
+		t.Fatal(err)
+	}
+	cred, err := integration.DefaultSecretStore(data).Get(context.Background(), codex.SecretName)
+	if err != nil || cred.Reveal() != login {
+		t.Fatalf("stored login: %v", err)
+	}
+	home, _ := os.ReadFile(filepath.Join(bin, "home"))
+	if _, err := os.Stat(strings.TrimSpace(string(home))); !os.IsNotExist(err) {
+		t.Fatalf("the temporary CODEX_HOME %s was not removed", home)
+	}
+	if err := runAuth(context.Background(), []string{"codex", "--bogus"}); err == nil || !strings.Contains(err.Error(), "usage") {
+		t.Fatalf("bad flag: %v", err)
 	}
 }
