@@ -23,7 +23,8 @@ import (
 // Version identifies the worker protocol. 2 added Mosso's tools (calls.go,
 // mcp.go), 3 the image store (images.go), 4 message keys (Message.Key), 5
 // github_push's force argument (tools.go), 6 the Google tools
-// (tools_google.go), 7 the Codex agent (Message.Agent, POST /codex/auth);
+// (tools_google.go), 7 the Codex agent (Message.Agent, /codex/auth,
+// Message.Retry, Event.Reason);
 // the server replaces an idle worker of another version.
 const Version = "7"
 
@@ -155,7 +156,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /tools/calls", s.toolCall)
 	mux.HandleFunc("POST /tools/calls/{id}/start", s.startCall)
 	mux.HandleFunc("POST /tools/calls/{id}/result", s.callResult)
-	mux.HandleFunc("POST /codex/auth", s.takeCodexAuth)
+	mux.HandleFunc("GET /codex/auth", s.getCodexAuth)
+	mux.HandleFunc("DELETE /codex/auth", s.ackCodexAuth)
 	return mux
 }
 
@@ -268,7 +270,7 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 	t.cancel = cancel
 	s.cur = t
 	// Recorded before unlocking, so a second copy of a keyed message finds it.
-	user := s.emit(Event{Type: EventUser, TaskID: t.id, Text: msg.Text, Attachments: msg.Attachments, Key: msg.Key})
+	user := s.emit(Event{Type: EventUser, TaskID: t.id, Text: msg.Text, Attachments: msg.Attachments, Key: msg.Key, Retry: msg.Retry})
 	s.mu.Unlock()
 	go s.work(ctx, t)
 	writeJSON(w, http.StatusAccepted, Accepted{TaskID: t.id, Seq: user.Seq})
@@ -312,7 +314,12 @@ func (s *Server) work(ctx context.Context, t *task) {
 	case err != nil && (stopped || errors.Is(err, context.Canceled)):
 		emit(Event{Type: EventStopped, Text: "Stopped. Send a message to continue the conversation."})
 	case err != nil:
-		emit(Event{Type: EventError, Text: err.Error()})
+		e := Event{Type: EventError, Text: err.Error()}
+		var re *ReasonError
+		if errors.As(err, &re) {
+			e.Reason = re.Reason
+		}
+		emit(e)
 	default:
 		emit(Event{Type: EventResult, SessionID: turn.SessionID, Result: &Result{
 			Text: turn.Result, IsError: turn.IsError, Subtype: turn.Subtype, Model: turn.Model,

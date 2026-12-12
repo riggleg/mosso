@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,23 +38,43 @@ func codexHome() string {
 
 // runCodex runs one Codex turn locally, as a child of the worker, like
 // runClaude. The prompt goes in on stdin. The ChatGPT login (msg.Token,
-// the content of auth.json) is written to Codex's auth.json, readable by
-// the sandbox user only, for the task, because Codex reads it from there;
-// once Codex exits the file is removed, and if Codex refreshed the tokens
-// meanwhile the new login is kept in memory for the server to take
-// (POST /codex/auth), since the old refresh token no longer works. The
-// tokens are redacted from every output line before it is recorded.
+// the content of auth.json, or the refreshed login the worker still holds
+// if that is newer) is written to Codex's auth.json, readable by the
+// sandbox user only, because Codex reads it from there; the file is
+// removed once Codex exits. When Codex refreshes its tokens, which
+// invalidates the old refresh token, the worker notices at once and keeps
+// the new login until the server confirms it stored it (see
+// keepCodexAuth). Every token, the refreshed ones included, is redacted
+// from each output line before it is recorded.
+//
+// If Codex's login fails before it did anything, the error has
+// ReasonCodexAuth, so the server can run the message again with a newer
+// login if another sandbox refreshed it.
 func (s *Server) runCodex(ctx context.Context, msg Message, emit func(Event)) (*claude.Turn, error) {
 	auth, err := codex.ParseAuth(msg.Token)
 	if err != nil {
 		return nil, err
+	}
+	if pending := s.pendingCodexAuth(); pending.NewerThan(auth) {
+		// The server has not confirmed storing it yet, so it sent an
+		// older one, whose refresh token no longer works.
+		auth = pending
 	}
 	home := codexHome()
 	authPath := filepath.Join(home, "auth.json")
 	if err := writeCodexAuth(home, authPath, auth); err != nil {
 		return nil, err
 	}
-	defer s.collectCodexAuth(authPath, auth)
+	defer os.Remove(authPath)
+	login := newCodexLogin(authPath, auth)
+	// check keeps a login Codex refreshed; it runs before each output
+	// line is redacted, so new tokens are known before they could show.
+	check := func() {
+		if got := login.check(); got != "" {
+			s.keepCodexAuth(got)
+		}
+	}
+	defer check()
 
 	args := codex.Args(codex.RunOptions{
 		SessionID:    msg.SessionID,
@@ -83,7 +104,10 @@ func (s *Server) runCodex(ctx context.Context, msg Message, emit func(Event)) (*
 		func(id string) { emit(Event{Type: EventSession, SessionID: id}) },
 		func(e claude.Event) { emit(Event{Type: EventClaude, Event: &e}) },
 	)
-	lines := claude.NewLineSplitter(func(line string) { p.Line(auth.Redact(line)) })
+	lines := claude.NewLineSplitter(func(line string) {
+		check()
+		p.Line(login.redact(line))
+	})
 	buf := make([]byte, 64<<10)
 	for {
 		n, err := stdout.Read(buf)
@@ -96,6 +120,7 @@ func (s *Server) runCodex(ctx context.Context, msg Message, emit func(Event)) (*
 	}
 	lines.Flush()
 	waitErr := cmd.Wait()
+	check()
 	turn, perr := p.Finish()
 	if perr != nil {
 		if ctx.Err() != nil {
@@ -106,11 +131,79 @@ func (s *Server) runCodex(ctx context.Context, msg Message, emit func(Event)) (*
 		if errors.As(waitErr, &exitErr) {
 			code = exitErr.ExitCode()
 		}
-		return nil, fmt.Errorf("codex exited with code %d: %s: %s", code, auth.Redact(perr.Error()), tail(auth.Redact(stderr.String())))
+		err := fmt.Errorf("codex exited with code %d: %s: %s", code, login.redact(perr.Error()), tail(login.redact(stderr.String())))
+		if !p.Active() && codex.IsAuthFailure(perr.Error()) {
+			return nil, &ReasonError{Reason: ReasonCodexAuth, Err: err}
+		}
+		return nil, err
+	}
+	if turn.IsError && !p.Active() && codex.IsAuthFailure(turn.Result) {
+		return nil, &ReasonError{Reason: ReasonCodexAuth, Err: fmt.Errorf("codex: %s", turn.Result)}
 	}
 	turn.Model = msg.Model
 	turn.DurationMS = time.Since(start).Milliseconds()
 	return turn, nil
+}
+
+// ReasonError is an error that ends a task with a reason the server acts
+// on (Event.Reason).
+type ReasonError struct {
+	Reason string
+	Err    error
+}
+
+func (e *ReasonError) Error() string { return e.Err.Error() }
+func (e *ReasonError) Unwrap() error { return e.Err }
+
+// codexLogin follows auth.json while Codex runs, to notice when Codex
+// refreshes its tokens.
+type codexLogin struct {
+	path string
+	sent codex.Auth // what Codex started with
+	mu   sync.Mutex
+	cur  codex.Auth // the latest login seen in the file
+	told codex.Auth // the last login check returned
+	mod  time.Time
+	size int64
+}
+
+func newCodexLogin(path string, sent codex.Auth) *codexLogin {
+	l := &codexLogin{path: path, sent: sent, cur: sent}
+	if fi, err := os.Stat(path); err == nil {
+		l.mod, l.size = fi.ModTime(), fi.Size()
+	}
+	return l
+}
+
+// check reads auth.json if it changed and returns the login in it, once,
+// if Codex refreshed it (a valid login other than the one it started
+// with); otherwise "".
+func (l *codexLogin) check() codex.Auth {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fi, err := os.Stat(l.path)
+	if err == nil && (!fi.ModTime().Equal(l.mod) || fi.Size() != l.size) {
+		l.mod, l.size = fi.ModTime(), fi.Size()
+		if b, err := os.ReadFile(l.path); err == nil {
+			if got, err := codex.ParseAuth(string(b)); err == nil {
+				l.cur = got
+			}
+		}
+	}
+	if l.cur == l.told || strings.TrimSpace(l.cur.Reveal()) == strings.TrimSpace(l.sent.Reveal()) {
+		return ""
+	}
+	l.told = l.cur
+	return l.cur
+}
+
+// redact removes the tokens of the login Codex started with and of the
+// latest one it wrote.
+func (l *codexLogin) redact(s string) string {
+	l.mu.Lock()
+	cur := l.cur
+	l.mu.Unlock()
+	return cur.Redact(l.sent.Redact(s))
 }
 
 // codexEnv is the worker's environment for Codex, without OpenAI API keys:
@@ -154,24 +247,18 @@ func writeCodexAuth(home, path string, auth codex.Auth) error {
 	return nil
 }
 
-// collectCodexAuth removes auth.json after a turn and keeps the login
-// Codex left in it if it differs from the one it was given: Codex
-// refreshed the tokens, and the old refresh token no longer works. It is
-// kept in memory and, if SetCodexAuthFile was called, in that file
-// (readable by the sandbox user only) until the server takes it, so it is
-// not lost if the sandbox session ends first.
-func (s *Server) collectCodexAuth(path string, sent codex.Auth) {
-	b, err := os.ReadFile(path)
-	_ = os.Remove(path)
-	if err != nil {
-		return
-	}
-	got, err := codex.ParseAuth(string(b))
-	if err != nil || strings.TrimSpace(got.Reveal()) == strings.TrimSpace(sent.Reveal()) {
-		return
-	}
+// keepCodexAuth keeps a login Codex refreshed, unless the worker already
+// holds a newer one, in memory and, if SetCodexAuthFile was called, in that
+// file (readable by the sandbox user only), so a session stop or a worker
+// restart does not lose it. It stays until the server confirms it stored
+// it (DELETE /codex/auth): the old refresh token no longer works, so this
+// may be the only working login.
+func (s *Server) keepCodexAuth(got codex.Auth) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if cur := s.pendingCodexAuthLocked(); cur != "" && !got.NewerThan(cur) {
+		return
+	}
 	s.codexAuth = got
 	if s.codexAuthFile != "" {
 		if err := writeCodexAuth(filepath.Dir(s.codexAuthFile), s.codexAuthFile, got); err != nil {
@@ -180,29 +267,56 @@ func (s *Server) collectCodexAuth(path string, sent codex.Auth) {
 	}
 }
 
+// pendingCodexAuth returns the refreshed login the server has not
+// confirmed storing yet, or "".
+func (s *Server) pendingCodexAuth() codex.Auth {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingCodexAuthLocked()
+}
+
+func (s *Server) pendingCodexAuthLocked() codex.Auth {
+	if s.codexAuth == "" && s.codexAuthFile != "" {
+		// A worker started again finds it in its file.
+		if b, err := os.ReadFile(s.codexAuthFile); err == nil {
+			s.codexAuth, _ = codex.ParseAuth(string(b))
+		}
+	}
+	return s.codexAuth
+}
+
 // SetCodexAuthFile makes the worker keep a refreshed Codex login in path
-// until the server takes it.
+// until the server has stored it.
 func (s *Server) SetCodexAuthFile(path string) { s.codexAuthFile = path }
 
-// takeCodexAuth answers POST /codex/auth with the login Codex refreshed
-// during a task, {"auth": "<auth.json>"}, and forgets it; 204 if there is
-// none. The server saves it in place of the one it sent.
-func (s *Server) takeCodexAuth(w http.ResponseWriter, _ *http.Request) {
-	s.mu.Lock()
-	auth := s.codexAuth
-	s.codexAuth = ""
-	if s.codexAuthFile != "" {
-		if auth == "" {
-			if b, err := os.ReadFile(s.codexAuthFile); err == nil {
-				auth, _ = codex.ParseAuth(string(b))
-			}
-		}
-		_ = os.Remove(s.codexAuthFile)
-	}
-	s.mu.Unlock()
+// getCodexAuth answers GET /codex/auth with the refreshed login the
+// server has not confirmed storing, {"auth": "<auth.json>"}, or 204.
+func (s *Server) getCodexAuth(w http.ResponseWriter, _ *http.Request) {
+	auth := s.pendingCodexAuth()
 	if auth == "" {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"auth": auth.Reveal()})
+}
+
+// ackCodexAuth answers DELETE /codex/auth?sha256=<hash>: the server stored
+// the login with that hash (codex.Auth.Hash), or one at least as new, so
+// the worker forgets it. A login that differs (Codex refreshed it again
+// meanwhile) is kept.
+func (s *Server) ackCodexAuth(w http.ResponseWriter, r *http.Request) {
+	hash := r.URL.Query().Get("sha256")
+	if hash == "" {
+		writeError(w, http.StatusBadRequest, "sha256 is required")
+		return
+	}
+	s.mu.Lock()
+	if cur := s.pendingCodexAuthLocked(); cur != "" && cur.Hash() == hash {
+		s.codexAuth = ""
+		if s.codexAuthFile != "" {
+			_ = os.Remove(s.codexAuthFile)
+		}
+	}
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }

@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,6 +120,9 @@ func TestCodexWorkspace(t *testing.T) {
 	if got := storedCodexAuth(t, secrets); got != codexRefreshed {
 		t.Fatal("the refreshed login was not stored")
 	}
+	if _, err := os.Stat(authFile); !os.IsNotExist(err) {
+		t.Fatal("the worker kept the refreshed login after Mosso stored it")
+	}
 	// A login older than the stored one never replaces it.
 	if err := os.WriteFile(authFile, []byte(codexOlder), 0o600); err != nil {
 		t.Fatal(err)
@@ -125,6 +130,9 @@ func TestCodexWorkspace(t *testing.T) {
 	srv.collectCodexAuth(context.Background(), ws.Name, fake.session(ws.Name))
 	if got := storedCodexAuth(t, secrets); got != codexRefreshed {
 		t.Fatal("an older login replaced the stored one")
+	}
+	if _, err := os.Stat(authFile); !os.IsNotExist(err) {
+		t.Fatal("the worker kept a login older than the stored one")
 	}
 
 	// After a restart the workspace still runs Codex.
@@ -196,5 +204,117 @@ func TestAgentSelection(t *testing.T) {
 	_ = json.Unmarshal(do(t, h, http.MethodGet, "/codex/auth", "").Body.Bytes(), &st)
 	if st["configured"] != false {
 		t.Fatalf("GET /codex/auth = %v", st)
+	}
+}
+
+// failingStore is a secret store whose writes fail while fail is set.
+type failingStore struct {
+	integration.SecretStore
+	fail bool
+}
+
+func (f *failingStore) Set(ctx context.Context, name string, cred integration.Credential) error {
+	if f.fail {
+		return errors.New("keychain locked")
+	}
+	return f.SecretStore.Set(ctx, name, cred)
+}
+
+// TestCodexRefreshKeptUntilStored: a refreshed login the host could not
+// store stays in the sandbox, is used there, and is stored later.
+func TestCodexRefreshKeptUntilStored(t *testing.T) {
+	srv, fake, secrets, _ := newCodexServer(t, codexLogin)
+	store := &failingStore{SecretStore: secrets, fail: true}
+	srv.mu.Lock()
+	srv.secrets = store
+	srv.mu.Unlock()
+	h := srv.Handler()
+	ws := createWorkspaceModel(t, h, `{"repo":"octo/widgets","agent":"codex"}`)
+	fw := fake.worker(ws.Name)
+	authFile := filepath.Join(t.TempDir(), "codex-auth.json")
+	fw.mu.Lock()
+	fw.w.SetCodexAuthFile(authFile)
+	fw.mu.Unlock()
+	if err := os.WriteFile(authFile, []byte(codexRefreshed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.collectCodexAuth(context.Background(), ws.Name, fake.session(ws.Name))
+	if _, err := os.Stat(authFile); err != nil {
+		t.Fatal("the worker dropped a refreshed login Mosso could not store")
+	}
+	if got := storedCodexAuth(t, secrets); got != codexLogin {
+		t.Fatal("the stored login changed")
+	}
+	store.fail = false
+	srv.collectCodexAuth(context.Background(), ws.Name, fake.session(ws.Name))
+	if got := storedCodexAuth(t, secrets); got != codexRefreshed {
+		t.Fatal("the refreshed login was not stored once storing worked")
+	}
+	if _, err := os.Stat(authFile); !os.IsNotExist(err) {
+		t.Fatal("the worker kept the login after Mosso stored it")
+	}
+}
+
+// TestCodexLoginRecovery: another workspace's sandbox refreshed the shared
+// login while this one started a turn with the old one, which Codex
+// rejects before doing anything. Mosso finds the newer login in the other
+// sandbox, stores it and sends the message again with it, once, showing
+// it once; without a newer login, it explains instead.
+func TestCodexLoginRecovery(t *testing.T) {
+	srv, fake, secrets, _ := newCodexServer(t, codexLogin)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	t.Cleanup(srv.CloseStreams)
+	h := srv.Handler()
+	other := createWorkspaceModel(t, h, `{"repo":"octo/widgets","agent":"codex"}`)
+	ws := createWorkspaceModel(t, h, `{"repo":"octo/widgets","agent":"codex"}`)
+	fake.claude.mu.Lock()
+	fake.claude.badLogin = codexLogin
+	fake.claude.mu.Unlock()
+
+	// Without a newer login anywhere: an explanation, no retry.
+	events := openEvents(t, ts.URL, ws.Name, "")
+	if rec := do(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/chat", `{"prompt":"first try"}`); rec.Code != http.StatusAccepted {
+		t.Fatalf("chat: %d %s", rec.Code, rec.Body)
+	}
+	got := events.until("notice")
+	if s := fake.claude.last(); s.SessionID != "" {
+		t.Fatalf("first try sent with session %q", s.SessionID)
+	}
+	if entryTypes(got) != "user error notice" || !strings.Contains(got[2].Text, "mosso auth codex") {
+		t.Fatalf("entries = %s %+v", entryTypes(got), got)
+	}
+	n := fake.claude.count()
+
+	// The other workspace's sandbox holds a refreshed login.
+	fw := fake.worker(other.Name)
+	authFile := filepath.Join(t.TempDir(), "codex-auth.json")
+	fw.mu.Lock()
+	fw.w.SetCodexAuthFile(authFile)
+	fw.mu.Unlock()
+	if err := os.WriteFile(authFile, []byte(codexRefreshed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rec := do(t, h, http.MethodPost, "/workspaces/"+ws.Name+"/chat", `{"prompt":"second try"}`); rec.Code != http.StatusAccepted {
+		t.Fatalf("chat: %d %s", rec.Code, rec.Body)
+	}
+	got = events.until("result")
+	if entryTypes(got) != "user error notice claude:tool_use claude:tool_result result" || got[0].Text != "second try" {
+		t.Fatalf("entries = %s", entryTypes(got))
+	}
+	if fake.claude.count() != n+2 {
+		t.Fatalf("%d runs, want the failed one and one retry", fake.claude.count()-n)
+	}
+	retry := fake.claude.last()
+	if !retry.Retry || retry.Token != codexRefreshed || retry.Text != "second try" || retry.SessionID != "" {
+		t.Fatalf("retry = retry %t, new login %t, text %q, session %q", retry.Retry, retry.Token == codexRefreshed, retry.Text, retry.SessionID)
+	}
+	if storedCodexAuth(t, secrets) != codexRefreshed {
+		t.Fatal("the newer login was not stored")
+	}
+	var ws2 testWorkspace
+	_ = json.Unmarshal(do(t, h, http.MethodGet, "/workspaces/"+ws.Name, "").Body.Bytes(), &ws2)
+	if ws2.Status != "ready" {
+		t.Fatalf("status after the retry = %q", ws2.Status)
 	}
 }

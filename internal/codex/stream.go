@@ -85,6 +85,7 @@ type item struct {
 type StreamParser struct {
 	turn      claude.Turn
 	done      bool   // turn.completed or turn.failed was seen
+	active    bool   // Codex did something: a message, a command, a tool call...
 	lastError string // the latest error event, for a run that ends without a turn
 	// started are the items whose tool_use was emitted; plans are the plan
 	// last shown for each todo_list item.
@@ -204,8 +205,17 @@ func (p *StreamParser) toolResult(size int, id, content string, isError bool) {
 	p.emit(size, claude.Event{Type: "tool_result", ToolUseID: id, Content: truncate(content, maxToolResultBytes), IsError: isError})
 }
 
+// Active reports whether Codex did anything in the turn so far: answered,
+// ran a command, changed a file, called a tool, searched or planned.
+// Reasoning and error notices do not count. A turn that failed before it
+// was active can be run again without repeating any of its work.
+func (p *StreamParser) Active() bool { return p.active }
+
 func (p *StreamParser) item(phase string, it item, size int) {
 	completed := phase == "completed"
+	if it.Type != "reasoning" && it.Type != "error" {
+		p.active = true
+	}
 	switch it.Type {
 	case "agent_message":
 		if completed && it.Text != "" {

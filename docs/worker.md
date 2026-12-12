@@ -185,7 +185,7 @@ token) travel in the command's environment, never in its arguments.
 | `GET /events?after=N[&follow=1]` | The events with a sequence number greater than N, one JSON object per line. With `follow`, the stream stays open, sends new events as they are recorded and a `{"type":"ping"}` line every 15 s. |
 | `POST /messages` | `{"agent","text","attachments","prompt","session_id","dir","system_prompt","model","token","key"}`. `agent` is `claude` (also when absent) or `codex` ([codex.md](codex.md)); `token` is that agent's credential. `model`, if set, is passed to `claude --model` or `codex exec --model`. Records the `user` event (with the `key`, if any) and starts Claude Code. `202 {"task_id","seq"}`; `409` if a task is running. A message whose `key` is already in the log is not run again: `200 {"task_id","seq","duplicate":true,"end_seq":…}` names the task that has it (`end_seq` is its terminal event, absent while it runs) (Mosso keys queued messages; see [queue.md](queue.md)). |
 | `POST /stop` | Interrupts the running task (`202`); `409` if idle. |
-| `POST /codex/auth` | The ChatGPT login Codex refreshed during a task, `{"auth": "…"}`, handed over once; `204` if there is none ([codex.md](codex.md#the-chatgpt-login)). |
+| `GET /codex/auth`, `DELETE /codex/auth?sha256=…` | The ChatGPT login Codex refreshed, `{"auth": "…"}` (`204` if none), kept until Mosso acknowledges storing it with its hash ([codex.md](codex.md#the-chatgpt-login)). |
 | `POST /tools/calls`, `POST /tools/calls/{id}/start`, `POST /tools/calls/{id}/result` | Claude's calls of Mosso's GitHub tools, relayed from the worker's MCP server (`mosso-worker mcp`) to the Mosso server and back; see [agent-github.md](agent-github.md#how-a-call-travels). |
 
 Events: `{"seq","time","type","task_id",…}` with `type` one of `user`
@@ -193,7 +193,7 @@ Events: `{"seq","time","type","task_id",…}` with `type` one of `user`
 same shape as in [claude-code.md](claude-code.md)), `result` (`result`,
 `session_id`), `error`, `stopped`, `interrupted`, `notice`, `tool_call`
 (`call`: `id`, `name`, `arguments`) and `tool_result` (`call`: `id`,
-`result` or `error`).
+`result` or `error`). An `error` event may carry `reason` (`codex_auth`: Codex's login failed before it did anything; see [codex.md](codex.md#the-chatgpt-login)); a `user` event `retry: true` when Mosso sent the message again after such a failure.
 
 A `claude` event's `images` lists the images it shows, as references into
 `images/` (`id`, `type`, `size`, `name`, `path`, `ref`), never their bytes.

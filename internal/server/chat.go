@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/riggleg/mosso/internal/claude"
+	"github.com/riggleg/mosso/internal/codex"
 	"github.com/riggleg/mosso/internal/github"
 	"github.com/riggleg/mosso/internal/worker"
 )
@@ -186,6 +187,14 @@ type turnRun struct {
 	// queued is the queued message the turn sends, if it is one. Its chat
 	// entry is added when the worker has it, and it leaves the queue then.
 	queued *queuedMessage
+	// codexAuth is the Codex login the turn was sent with; retry says it
+	// sends a message again after a login failure (recoverCodexTurn).
+	// Guarded by Server.mu.
+	codexAuth codex.Auth
+	retry     bool
+	// sessionID is the session the turn was sent to resume ("" for a new
+	// one); a retry resumes the same.
+	sessionID string
 	// turn and err are how it ended, for the synchronous endpoint.
 	turn *claude.Turn
 	err  error
@@ -221,6 +230,7 @@ func (s *Server) beginTurnLocked(ws *workspace, token credential, prompt string,
 	if sessionID != nil {
 		sid = *sessionID
 	}
+	run.sessionID = sid
 	c.running, c.err = run, ""
 	ws.taskRunning = true
 	if run.userIdx < 0 && queued == nil {
@@ -243,7 +253,13 @@ func (s *Server) beginTurnLocked(ws *workspace, token credential, prompt string,
 				// next start finds out from the worker whether it got the
 				// message (a queued one is sent again if not).
 				run.err = err
-				close(run.done)
+				// The turn may have ended already: the worker can finish it
+				// and the follower record it before its submission returns.
+				select {
+				case <-run.done:
+				default:
+					close(run.done)
+				}
 				return
 			}
 			if run.stopped {
@@ -306,6 +322,10 @@ func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, to
 	}
 	s.mu.Lock()
 	system := workspacePrompt(ws)
+	retry := run.retry
+	if agent == agentCodex {
+		run.codexAuth = codex.Auth(token)
+	}
 	s.mu.Unlock()
 	attsJSON, _ := json.Marshal(atts)
 	if len(atts) == 0 {
@@ -313,6 +333,7 @@ func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, to
 	}
 	msg := worker.Message{
 		Agent:        agent,
+		Retry:        retry,
 		Text:         prompt,
 		Attachments:  attsJSON,
 		Prompt:       claudePrompt(prompt, atts),
@@ -400,6 +421,13 @@ func (s *Server) applyEvent(ws *workspace, e worker.Event) {
 	}
 	switch e.Type {
 	case worker.EventUser:
+		if e.Retry {
+			// A message sent again: the chat already shows it.
+			if run != nil && run.taskID == "" {
+				run.taskID = e.TaskID
+			}
+			break
+		}
 		if run != nil && (run.taskID == "" || run.taskID == e.TaskID) && run.userIdx >= 0 && run.userIdx < len(c.entries) && c.entries[run.userIdx].Seq == 0 {
 			c.entries[run.userIdx].Seq = e.Seq // the entry Mosso added when submitting
 			if run.taskID == "" {
@@ -491,6 +519,18 @@ func (s *Server) applyEvent(ws *workspace, e worker.Event) {
 		s.pauseQueueLocked(ws, queueFailed)
 		if run != nil {
 			run.err = errors.New(e.Text)
+		}
+		if e.Reason == worker.ReasonCodexAuth && run != nil {
+			// Codex did nothing; the thread it may have started is empty, so
+			// the conversation continues from where the turn was sent.
+			c.sessionID = run.sessionID
+		}
+		if e.Reason == worker.ReasonCodexAuth && run != nil && run.codexAuth != "" && !run.retry &&
+			run.userIdx >= 0 && run.userIdx < len(c.entries) && s.vercel != nil {
+			// Codex's login failed before it did anything: a newer login
+			// may exist (once only, so a bad login cannot loop).
+			u := c.entries[run.userIdx]
+			go s.recoverCodexTurn(ws, run.codexAuth, run.sessionID, run.userIdx, u.Text, u.Attachments)
 		}
 		s.finishTurnLocked(ws, run)
 	case worker.EventStopped:

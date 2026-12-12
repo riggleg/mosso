@@ -43,11 +43,21 @@ reports whether there is one (`{"configured": true, "source": …,
 
 ## How it works
 
-1. **Install.** When a Codex workspace is created, Mosso installs the Codex
-   CLI for the sandbox user from the official standalone release on GitHub
-   (`codex-<arch>-unknown-linux-musl`, the latest release) into
-   `~/.local/bin/codex`. It is statically linked, so it works on any sandbox
-   image without Node.js. Claude Code is not installed in a Codex workspace.
+1. **Install.** When a Codex workspace is created, Mosso installs a
+   **pinned** Codex CLI release (`Version` in `internal/codex/codex.go`,
+   currently 0.177.3) for the sandbox user from the official standalone
+   release on GitHub: `codex-<arch>-unknown-linux-musl` and
+   `codex-code-mode-host-<arch>-unknown-linux-musl`, which Codex looks for
+   next to itself, into `~/.local/bin`. Each archive is checked against the
+   SHA-256 digest pinned in the code before anything is extracted; a
+   mismatch stops the install. A sandbox with another version installed gets
+   the pinned one. The binaries are statically linked, so they work on any
+   sandbox image without Node.js (the image needs `sha256sum`, part of
+   coreutils). Claude Code is not installed in a Codex workspace.
+
+   To upgrade, change `Version` and the digests together: GitHub shows each
+   asset's SHA-256 on the release page (and as `digest` in the releases
+   API); check that a downloaded archive matches before committing it.
 2. **Run.** Each message is one non-interactive run in the checkout, started
    by the [worker](worker.md) as its child, with the prompt on stdin:
 
@@ -103,22 +113,41 @@ refresh and ID tokens are redacted from Codex's output before it is recorded.
 
 **Refresh.** Codex refreshes its tokens about every 8 days (and after a 401)
 and writes them back to `auth.json`; the old refresh token then stops
-working. So after every Codex turn, and before sending the next one, Mosso
-asks the worker for a refreshed login (`POST /codex/auth`). If Codex left a
-different `auth.json`, the worker kept it (in memory, and in
-`/vercel/sandbox/.mosso/codex-auth.json`, mode `0600`, so a session stop does
-not lose it) and hands it over once; Mosso stores it in place of the old one
-unless the stored one is at least as new (compared by `last_refresh`). This
-follows OpenAI's guidance for running Codex with a ChatGPT login in
-automation: seed `auth.json`, let Codex refresh it, persist the updated file.
+working. The worker checks `auth.json` before handling each line of Codex's
+output and at the end of the turn, so it notices a refresh at once: it
+redacts the new tokens too, and keeps the new login (in memory, and in
+`/vercel/sandbox/.mosso/codex-auth.json`, mode `0600`, so a session stop or a
+worker restart does not lose it).
 
-**Limitation: concurrent refreshes.** OpenAI recommends one `auth.json` per
-machine or serialized stream of runs. Mosso shares one login across
-workspaces and keeps it current as above, which works as long as two
-sandboxes do not refresh it at the same moment. If two Codex turns start at
-once just when the login is due for its weekly refresh, one of them can
-fail with an authentication error. Run `mosso auth codex` again if that
-happens.
+After every Codex turn, and before sending the next one, Mosso reads the
+refreshed login from the worker (`GET /codex/auth`) and stores it in place of
+the old one, unless the stored one is at least as new (a later
+`last_refresh`). Only then does it tell the worker it may forget it
+(`DELETE /codex/auth?sha256=<hash of that login>`); the worker forgets it only
+if it still holds exactly that login. If storing fails, the sandbox keeps the
+login, uses it for its next turns (it is newer than the one Mosso sends), and
+Mosso tries to store it again after the next turn. This follows OpenAI's
+guidance for running Codex with a ChatGPT login in automation: seed
+`auth.json`, let Codex refresh it, persist the updated file.
+
+**Concurrent refreshes.** OpenAI recommends one `auth.json` per machine or
+serialized stream of runs. Mosso shares one login across workspaces and does
+not serialize turns. If one workspace's Codex refreshes the login while
+another's starts with the old one, the second fails to sign in ("Your access
+token could not be refreshed"). Then:
+
+- If Codex had not done anything yet (no message, command, file change or
+  tool call), the worker marks the error (`reason: "codex_auth"`). Mosso
+  collects refreshed logins from every running Codex workspace (the one that
+  refreshed has it already, even mid-turn), and if the stored login is now
+  newer than the one the failed turn used, it sends the message again with
+  it, **once**. The chat shows the message once, the error, and a notice
+  that it was sent again. The thread the failed attempt started is empty and
+  is not resumed.
+- If Codex had already done something, the turn is never run again: it ends
+  with Codex's error, as any failure does.
+- If no newer login exists, the chat says so; the next message uses the
+  newest stored login. If it keeps failing, run `mosso auth codex`.
 
 ## Security model and limitations
 
@@ -131,8 +160,8 @@ The same model as for Claude Code applies (see
   could read and exfiltrate it. Only point Codex at code you trust. If you
   suspect exposure, sign out of the affected sessions in your ChatGPT
   account's security settings and run `mosso auth codex` again.
-- A refreshed login waits in the worker's state directory until Mosso takes
-  it, normally within seconds of the turn's end.
+- A refreshed login waits in the worker's state directory until Mosso has
+  stored it, normally within seconds of the turn's end.
 - The refreshed login comes back to Mosso through the worker API, that is,
   in the output of a short command run through Vercel's command API (as the
   rest of the worker's answers do).
@@ -151,19 +180,31 @@ The same model as for Claude Code applies (see
 ## Tests
 
 `go test ./...` covers: parsing `codex exec --json` output (every item type,
-failed turns, runs that end without a turn), the command line, the login's
-parsing, comparison and redaction (`internal/codex`); the worker running a
-fake `codex` binary: the login file's mode and removal, the API key kept
-away, redaction, resuming the thread, a refreshed login kept and handed over
-once, also after a worker restart (`internal/worker`); and the server over a
-fake sandbox: creating Codex workspaces (the Codex CLI installed, not Claude
-Code), the agent and model choice and validation, every turn sent with the
-agent, model and login, the refreshed login stored and used for the next
-turn but never replaced by an older one, a restart keeping the workspace's
-agent, and the errors without a login (`internal/server`).
+failed turns, runs that end without a turn, whether Codex did anything), the
+command line, the login's parsing, comparison, hash and redaction, the
+recognition of login failures, and the install script refusing an archive
+whose checksum does not match (`internal/codex`); the worker running a fake
+`codex` binary: the login file's mode and removal, the API key kept away,
+redaction of the tokens Codex starts with and of the ones it refreshes,
+resuming the thread, a refreshed login kept until acknowledged (also after a
+worker restart, and not by an acknowledgement of another login) and used
+instead of an older one, and login failures marked only before Codex did
+anything (`internal/worker`); and the server over a fake sandbox: creating
+Codex workspaces (the Codex CLI installed, not Claude Code), the agent and
+model choice and validation, every turn sent with the agent, model and login,
+the refreshed login stored, acknowledged and used for the next turn but never
+replaced by an older one, a login that cannot be stored kept in the sandbox
+and stored later, the recovery from a login another sandbox refreshed (sent
+again once, shown once, from the right session) and the explanation when
+there is none, a restart keeping the workspace's agent, and the errors
+without a login (`internal/server`).
 
-**Not verified by the author:** a live run against the real Codex CLI and a
-ChatGPT account, in a real Vercel Sandbox. The command line follows the
-Codex documentation (`codex exec --json`, `resume`, `--sandbox`, `-c`
-overrides for `developer_instructions` and `mcp_servers`); check it with
-`codex exec --help` if a Codex release changes them.
+**Checked against the real Codex 0.177.3 binary** (without a ChatGPT
+account): the install script downloads, verifies and installs it; every `-c`
+key Mosso passes is accepted with `--strict-config`; `resume`, `--json`,
+`--sandbox` and `--model` are in `codex exec --help`; and a login whose
+refresh fails ends with `turn.failed` "Your access token could not be
+refreshed. Please log out and sign in again.", before any item.
+
+**Not verified:** a full run with a real ChatGPT account in a real Vercel
+Sandbox.

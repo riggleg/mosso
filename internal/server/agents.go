@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/riggleg/mosso/internal/claude"
 	"github.com/riggleg/mosso/internal/codex"
@@ -206,9 +207,9 @@ func (s *Server) ensureAgent(ctx context.Context, name, sandboxSession, agent st
 // codex`: the auth.json Codex wrote, kept in the host's secret store
 // (the macOS Keychain, or encrypted files; see integration.SecretStore).
 // Each turn hands it to the sandbox; when Codex refreshes its tokens
-// (about weekly), the worker keeps the new login and Mosso takes it back
-// and stores it in place of the old one, whose refresh token no longer
-// works. See docs/codex.md.
+// (about weekly), the worker keeps the new login until Mosso has stored it
+// in place of the old one, whose refresh token no longer works, and said
+// so. See docs/codex.md.
 
 // loadCodexAuth returns the stored Codex login.
 func (s *Server) loadCodexAuth(ctx context.Context) (codex.Auth, string, error) {
@@ -276,9 +277,12 @@ func (s *Server) freshCodexAuth(ctx context.Context, wsName, sandboxSession stri
 	return auth, err
 }
 
-// collectCodexAuthLocked is collectCodexAuth. Call with s.codexAuthMu held.
+// collectCodexAuthLocked is collectCodexAuth. The worker forgets the
+// refreshed login only once Mosso stored it (or holds one at least as
+// new) and acknowledged it; if storing fails, it stays in the worker and
+// is collected again later. Call with s.codexAuthMu held.
 func (s *Server) collectCodexAuthLocked(ctx context.Context, wsName, sandboxSession string) {
-	res, err := s.workerCall(ctx, sandboxSession, http.MethodPost, "/codex/auth", nil)
+	res, err := s.workerCall(ctx, sandboxSession, http.MethodGet, "/codex/auth", nil)
 	if err != nil || res.Status != http.StatusOK {
 		if err != nil && !errors.Is(err, errWorkerDown) {
 			log.Printf("workspace %s: check for a refreshed Codex login: %v", wsName, err)
@@ -296,10 +300,75 @@ func (s *Server) collectCodexAuthLocked(ctx context.Context, wsName, sandboxSess
 		err = s.saveRefreshedCodexAuthLocked(ctx, auth)
 	}
 	if err != nil {
-		log.Printf("workspace %s: Codex refreshed its login, but it could not be saved: %v; if Codex stops working, run `mosso auth codex` again", wsName, err)
+		log.Printf("workspace %s: Codex refreshed its login, but it could not be saved: %v; the sandbox keeps it and Mosso tries again after the next turn", wsName, err)
 		return
 	}
-	log.Printf("workspace %s: saved the Codex login Codex refreshed", wsName)
+	res, err = s.workerCall(ctx, sandboxSession, http.MethodDelete, "/codex/auth?sha256="+auth.Hash(), nil)
+	if err == nil && res.Status != http.StatusNoContent {
+		err = fmt.Errorf("status %d: %s", res.Status, res.errorMessage())
+	}
+	if err != nil {
+		log.Printf("workspace %s: tell the worker the refreshed Codex login is saved: %v", wsName, err)
+	}
+}
+
+// collectAllCodexAuthLocked collects refreshed logins from every Codex
+// workspace whose sandbox runs. Call with s.codexAuthMu held.
+func (s *Server) collectAllCodexAuthLocked(ctx context.Context) {
+	type target struct{ name, session string }
+	var targets []target
+	s.mu.Lock()
+	for _, ws := range s.workspaces {
+		if agentOf(ws.Agent) == agentCodex && ws.sandboxState == sandboxRunning && !ws.creating {
+			targets = append(targets, target{ws.Name, ws.Sandbox.SessionID})
+		}
+	}
+	s.mu.Unlock()
+	for _, t := range targets {
+		s.collectCodexAuthLocked(ctx, t.name, t.session)
+	}
+}
+
+// codexAuthHelp is said in the chat when Codex's login failed and Mosso
+// found no newer one to try.
+const codexAuthHelp = "Codex could not use its ChatGPT login. Another workspace has probably refreshed it and is still working: Mosso picks up the new login when that workspace's turn ends, and uses the newest login for your next message. If this keeps happening, run `mosso auth codex` to sign in again."
+
+// recoverCodexTurn runs a message again whose turn failed because Codex's
+// login did not work before Codex did anything (worker.ReasonCodexAuth),
+// if a newer login than the one it was sent with can be found: another
+// workspace's sandbox may have refreshed the login, which invalidates the
+// old refresh token. It collects refreshed logins from every running Codex
+// workspace first. The message is sent again once, as the same chat
+// entry; nothing else waits for it.
+func (s *Server) recoverCodexTurn(ws *workspace, sent codex.Auth, sessionID string, idx int, prompt string, atts []attachment) {
+	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+	defer cancel()
+	s.codexAuthMu.Lock()
+	s.collectAllCodexAuthLocked(ctx)
+	latest, _, err := s.loadCodexAuth(ctx)
+	s.codexAuthMu.Unlock()
+	if err != nil || !latest.NewerThan(sent) {
+		s.addEntry(ws.chat, chatEntry{Type: "notice", Text: codexAuthHelp})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil || ws.sandboxState != sandboxRunning || s.busy[ws.Name] || ws.chat.running != nil || idx < 0 || idx >= len(ws.chat.entries) {
+		// Something else runs (or the user moved on): their next message
+		// gets the new login.
+		ws.chat.add(chatEntry{Type: "notice", Text: "Mosso found a newer Codex login; your next message uses it."})
+		return
+	}
+	s.busy[ws.Name] = true
+	s.changedLocked(ws.Name)
+	if ws.QueuePaused == queueFailed {
+		ws.QueuePaused = "" // the failure is being dealt with
+	}
+	ws.chat.add(chatEntry{Type: "notice", Text: "Another workspace had refreshed Codex's ChatGPT login. Sending your message again with the new login; Codex had not started on it."})
+	// The failed attempt may have started a thread; the retry continues
+	// from where the failed turn was sent instead.
+	run := s.beginTurnLocked(ws, credential(latest), prompt, atts, &sessionID, idx, nil)
+	run.retry = true // read by submitTurn under s.mu
 }
 
 // codexAuthStatus reports whether a Codex login is available and where it

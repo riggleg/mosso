@@ -1,8 +1,11 @@
 package codex
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -34,8 +37,11 @@ func (a Auth) Reveal() string             { return string(a) }
 
 // authFile is the part of auth.json Mosso reads.
 type authFile struct {
-	APIKey *string `json:"OPENAI_API_KEY"`
-	Tokens *struct {
+	// AuthMode is "chatgpt" or "apikey" (older versions of Codex did not
+	// write it).
+	AuthMode string  `json:"auth_mode"`
+	APIKey   *string `json:"OPENAI_API_KEY"`
+	Tokens   *struct {
 		IDToken      string `json:"id_token"`
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
@@ -58,8 +64,8 @@ func ParseAuth(raw string) (Auth, error) {
 	if err := json.Unmarshal([]byte(raw), &f); err != nil {
 		return "", errors.New("the Codex auth.json is not valid JSON")
 	}
-	if f.Tokens == nil || f.Tokens.RefreshToken == "" || f.Tokens.AccessToken == "" {
-		if f.APIKey != nil && *f.APIKey != "" {
+	if f.AuthMode == "apikey" || f.Tokens == nil || f.Tokens.RefreshToken == "" || f.Tokens.AccessToken == "" {
+		if f.AuthMode == "apikey" || (f.APIKey != nil && *f.APIKey != "") {
 			return "", errors.New("this Codex login uses an OpenAI API key; Mosso uses a ChatGPT sign-in, so subscription use is not billed per token: run `mosso auth codex`")
 		}
 		return "", errors.New("the Codex auth.json has no ChatGPT tokens: sign in again with `mosso auth codex`")
@@ -77,14 +83,24 @@ func (a Auth) file() authFile {
 func (a Auth) LastRefresh() time.Time { return a.file().LastRefresh }
 
 // NewerThan reports whether a was refreshed after b, so it should replace
-// b. An auth without a refresh time is never newer than one with one.
-func (a Auth) NewerThan(b Auth) bool {
-	ta, tb := a.LastRefresh(), b.LastRefresh()
-	if ta.Equal(tb) {
-		return a != b && !ta.IsZero() && tb.IsZero()
-	}
-	return ta.After(tb)
+// b. A login without a refresh time is never newer.
+func (a Auth) NewerThan(b Auth) bool { return a.LastRefresh().After(b.LastRefresh()) }
+
+// Hash identifies a login without revealing it: the SHA-256 of its
+// content, in hex. The server acknowledges a refreshed login with it.
+func (a Auth) Hash() string {
+	sum := sha256.Sum256([]byte(a))
+	return hex.EncodeToString(sum[:])
 }
+
+// authFailure matches the errors Codex reports when its login does not
+// work, for example "Your access token could not be refreshed. Please log
+// out and sign in again." after another machine used the refresh token.
+var authFailure = regexp.MustCompile(`(?i)could not be refreshed|refresh token|sign in again|log ?in again|not logged in|\b401\b|unauthori[sz]ed`)
+
+// IsAuthFailure reports whether a Codex error message says its login did
+// not work.
+func IsAuthFailure(msg string) bool { return authFailure.MatchString(msg) }
 
 // secrets are the values Redact removes: the tokens, and the file itself.
 func (a Auth) secrets() []string {

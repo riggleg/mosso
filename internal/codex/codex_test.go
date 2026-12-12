@@ -2,6 +2,9 @@ package codex
 
 import (
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -141,7 +144,7 @@ func TestArgs(t *testing.T) {
 }
 
 func authJSON(access, refresh, last string) string {
-	return `{"OPENAI_API_KEY":null,"tokens":{"id_token":"idtok-123456789","access_token":"` + access + `","refresh_token":"` + refresh + `","account_id":"acc"},"last_refresh":"` + last + `"}`
+	return `{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"id_token":"id-token-for-tests","access_token":"` + access + `","refresh_token":"` + refresh + `","account_id":"acc"},"last_refresh":"` + last + `"}`
 }
 
 func TestAuth(t *testing.T) {
@@ -150,16 +153,20 @@ func TestAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := ParseAuth(authJSON("access-222222222", "refresh-22222222", "2026-12-09T00:00:00Z"))
-	if !b.NewerThan(a) || a.NewerThan(b) || a.NewerThan(a) {
+	noTime, _ := ParseAuth(`{"tokens":{"access_token":"access-3","refresh_token":"refresh-3"}}`)
+	if !b.NewerThan(a) || a.NewerThan(b) || a.NewerThan(a) || noTime.NewerThan(a) || !a.NewerThan(noTime) {
 		t.Fatal("NewerThan")
 	}
-	if got := a.Redact("tok access-111111111 and refresh-11111111 idtok-123456789"); strings.Contains(got, "1111") || strings.Contains(got, "idtok") {
+	if a.Hash() == b.Hash() || len(a.Hash()) != 64 || strings.Contains(a.Hash(), "access") {
+		t.Fatal("Hash")
+	}
+	if got := a.Redact("tok access-111111111 and refresh-11111111 id-token-for-tests"); strings.Contains(got, "1111") || strings.Contains(got, "id-token") {
 		t.Fatalf("redacted = %q", got)
 	}
 	if s := (struct{ A Auth }{a}); strings.Contains(func() string { b, _ := json.Marshal(s); return string(b) }(), "access") {
 		t.Fatal("Auth marshals its content")
 	}
-	for _, bad := range []string{"", "{", `{"OPENAI_API_KEY":"sk-proj-x"}`, `{"tokens":{"access_token":"a"}}`} {
+	for _, bad := range []string{"", "{", `{"OPENAI_API_KEY":"sk-proj-x"}`, `{"auth_mode":"apikey","OPENAI_API_KEY":"x"}`, `{"tokens":{"access_token":"a"}}`} {
 		if _, err := ParseAuth(bad); err == nil {
 			t.Errorf("ParseAuth(%q): want an error", bad)
 		} else if bad != "" && strings.Contains(err.Error(), bad) {
@@ -175,6 +182,72 @@ func TestModels(t *testing.T) {
 	for _, m := range Models {
 		if claude.KnownModel(m.ID) || !claude.ValidModelID(m.ID) {
 			t.Errorf("model %s collides with a Claude model or is not a valid ID", m.ID)
+		}
+	}
+}
+
+func TestIsAuthFailure(t *testing.T) {
+	for _, msg := range []string{
+		"Your access token could not be refreshed. Please log out and sign in again.",
+		"Your refresh token has already been used to generate a new access token. Please try signing in again.",
+		"unexpected status 401 Unauthorized",
+		"Not logged in. Run `codex login` or set CODEX_API_KEY.",
+	} {
+		if !IsAuthFailure(msg) {
+			t.Errorf("not an auth failure: %q", msg)
+		}
+	}
+	for _, msg := range []string{"You've hit your usage limit.", "stream disconnected before completion", "exit code 1"} {
+		if IsAuthFailure(msg) {
+			t.Errorf("an auth failure: %q", msg)
+		}
+	}
+}
+
+// TestActive: a turn counts as started once Codex does something, not for
+// notices or reasoning (Codex reports a missing helper as an error item
+// before the turn starts).
+func TestActive(t *testing.T) {
+	p := NewStreamParser(nil, nil)
+	p.Line(`{"type":"thread.started","thread_id":"` + thread + `"}`)
+	p.Line(`{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Code Mode is unavailable"}}`)
+	p.Line(`{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"hm"}}`)
+	if p.Active() {
+		t.Fatal("active after a notice and reasoning")
+	}
+	p.Line(`{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"ls","status":"in_progress"}}`)
+	if !p.Active() {
+		t.Fatal("not active after a command")
+	}
+}
+
+// TestInstallVerifiesChecksum runs the install script with a curl that
+// returns a tampered archive: nothing is installed.
+func TestInstallVerifiesChecksum(t *testing.T) {
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		t.Skip("no sha256sum")
+	}
+	home, bin := t.TempDir(), t.TempDir()
+	// curl -fsSL -o FILE URL: write junk to FILE.
+	fake := "#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -o ]; then echo tampered > \"$2\"; fi; shift; done\n"
+	if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-c", installScript)
+	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "does not have the expected SHA-256") {
+		t.Fatalf("install = %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".local/bin/codex")); !os.IsNotExist(err) {
+		t.Fatal("a tampered codex was installed")
+	}
+	if !strings.Contains(installScript, "rust-v$version") || !strings.Contains(installScript, "version="+Version) {
+		t.Fatal("the script does not download the pinned version")
+	}
+	for arch, sums := range checksums {
+		if len(sums.codex) != 64 || len(sums.host) != 64 || !strings.Contains(installScript, sums.codex) || !strings.Contains(installScript, sums.host) {
+			t.Errorf("%s checksums missing from the script", arch)
 		}
 	}
 }
