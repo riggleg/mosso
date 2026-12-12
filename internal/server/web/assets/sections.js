@@ -76,7 +76,7 @@ const Sections = (() => {
   // it shows, sent explicitly, so the section's or the defaults' values
   // only apply where the dialog shows them. Without a section and without
   // the settings, the image and setup script were not prefilled, so they
-  // are left to the server's defaults.
+  // are left to the server's defaults. Docker is only sent when enabled.
   function createBody(sectionId, values, prefilled) {
     const body = { repo: values.repo };
     if (sectionId) body.section_id = sectionId;
@@ -86,6 +86,7 @@ const Sections = (() => {
       body.image = values.image || "";
       body.setup_script = values.setup_script || "";
     }
+    if (values.docker) body.docker = true;
     body.instructions = values.instructions || "";
     if (values.prompt) body.prompt = values.prompt;
     return body;

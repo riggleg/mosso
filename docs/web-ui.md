@@ -30,7 +30,7 @@ frontend build step, Node.js dependency or separate frontend server.
    the workspace keeps its model for good. See [models.md](models.md).
    Optionally type the **first message** (Cmd/Ctrl+Enter creates), and
    under *Sandbox environment* change the image or setup script for this
-   workspace (the defaults are set with **Change** next to *Sandbox*; see
+   workspace, or check **Enable Docker** (the defaults are set with **Change** next to *Sandbox*; see
    [sandbox-environment.md](sandbox-environment.md)). Mosso provisions a
    sandbox, clones the base branch onto a new `mosso/*` branch, runs the
    setup script, if any, with its output streaming into the chat, and

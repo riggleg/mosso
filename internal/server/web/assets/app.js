@@ -1191,10 +1191,11 @@ function renderHeader() {
   model.classList.remove("hidden");
   // The sandbox environment, if the workspace has a custom one.
   const env = $("ws-env");
-  env.classList.toggle("hidden", !ws.image && !ws.setup_script);
-  env.textContent = imageName(ws.image) + (ws.setup_script ? " · setup" : "");
+  env.classList.toggle("hidden", !ws.image && !ws.setup_script && !ws.docker);
+  env.textContent = imageName(ws.image) + (ws.docker ? " · Docker" : "") + (ws.setup_script ? " · setup" : "");
   env.title =
     (ws.image ? `The sandbox was created from the image ${ws.image}.` : "The sandbox runs Mosso's built-in runtime.") +
+    (ws.docker ? "\n\nDocker is enabled: Mosso installed Docker Engine and starts its daemon in every sandbox session." : "") +
     (ws.setup_script ? "\n\nSetup script, run once after the clone:\n\n" + ws.setup_script : "");
   const instr = $("ws-instructions");
   instr.classList.toggle("hidden", !ws.instructions);
@@ -1368,6 +1369,7 @@ function renderWorking() {
       text =
         {
           cloning: "Setting up the workspace: cloning the repository…",
+          docker: "Setting up the workspace: installing and starting Docker…",
           setup: "Running the setup script…",
           installing: "Setting up the workspace: installing Claude Code and starting the worker…",
         }[ws.step] || "Setting up the workspace: provisioning the sandbox, cloning and installing Claude Code…";
@@ -2395,6 +2397,7 @@ function fillCreate() {
   if (state.settings) modelOptions($("create-model"), start.model);
   $("create-image").value = start.image;
   $("create-setup").value = start.setup_script;
+  $("create-docker").checked = false; // off unless asked for, whatever the section
   $("create-instructions").value = start.instructions;
   $("create-image").placeholder = imageName("");
   if ($("create-repo").value) loadBranches($("create-repo").value);
@@ -2409,6 +2412,7 @@ function createValues() {
     model: $("create-model").value,
     image: $("create-image").value.trim(),
     setup_script: $("create-setup").value,
+    docker: $("create-docker").checked,
     instructions: $("create-instructions").value,
   };
 }
@@ -2418,7 +2422,7 @@ function createValues() {
 // sums up the collapsed parts.
 function updateCreateSummary() {
   const v = createValues();
-  $("create-env-summary").textContent = "· " + imageName(v.image) + (v.setup_script.trim() ? " · setup script" : " · no setup script");
+  $("create-env-summary").textContent = "· " + imageName(v.image) + (v.docker ? " · Docker" : "") + (v.setup_script.trim() ? " · setup script" : " · no setup script");
   const lines = v.instructions.trim() ? v.instructions.trim().split("\n").length : 0;
   $("create-instr-summary").textContent = lines ? `· ${lines} line${lines === 1 ? "" : "s"}` : "· none";
   const sec = createSection();
@@ -2468,6 +2472,7 @@ function setCreating(on) {
   $("create-prompt").disabled = on;
   $("create-image").disabled = on;
   $("create-setup").disabled = on;
+  $("create-docker").disabled = on;
   $("create-section").disabled = on;
   $("create-instructions").disabled = on;
 }
@@ -2557,7 +2562,7 @@ function init() {
   $("new-workspace").addEventListener("click", () => openCreate());
   $("empty-new").addEventListener("click", () => openCreate());
   $("create-section").addEventListener("change", fillCreate);
-  for (const id of ["create-repo", "create-base", "create-model", "create-image", "create-setup", "create-instructions"]) {
+  for (const id of ["create-repo", "create-base", "create-model", "create-image", "create-setup", "create-docker", "create-instructions"]) {
     $(id).addEventListener("input", updateCreateSummary);
     $(id).addEventListener("change", updateCreateSummary);
   }

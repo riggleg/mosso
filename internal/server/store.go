@@ -117,6 +117,8 @@ type workspaceState struct {
 	LastSeq     int64        `json:"last_seq"`
 	TaskRunning bool         `json:"task_running"`
 	Attachments []attachment `json:"attachments,omitempty"`
+	// Docker says the workspace was created with Docker enabled.
+	Docker bool `json:"docker,omitempty"`
 	// QueuedPrompt says the first message given when the workspace was
 	// created (its first user entry) is not known to have reached the
 	// worker, so a restart must send it or match it to the worker's copy.

@@ -119,6 +119,13 @@ test("without a section or settings, the server's defaults apply", () => {
   assert.deepStrictEqual(body, { repo: "octo/widgets", base: "", instructions: "" });
 });
 
+test("Docker is only asked for when the box is checked", () => {
+  const values = { ...Sections.startingPoint(null, settings), repo: "octo/widgets" };
+  assert.strictEqual("docker" in Sections.createBody(null, values, true), false);
+  assert.strictEqual("docker" in Sections.createBody(null, { ...values, docker: false }, true), false);
+  assert.strictEqual(Sections.createBody(null, { ...values, docker: true }, true).docker, true);
+});
+
 test("repositories can be pasted as URLs", () => {
   assert.strictEqual(Sections.cleanRepo(" https://github.com/perx/api.git "), "perx/api");
   assert.strictEqual(Sections.cleanRepo("perx/api/"), "perx/api");
