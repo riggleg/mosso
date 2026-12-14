@@ -153,11 +153,53 @@ function modelName(id) {
   return m ? m.name : id;
 }
 
-// modelOptions fills a <select> with the models, selecting one.
-function modelOptions(select, selected) {
+// agents are the agents a workspace can run (Claude Code, Codex).
+function agents() {
+  return (state.settings && state.settings.agents) || [{ id: "claude", name: "Claude Code" }];
+}
+
+// modelAgent returns the agent that runs a model; Claude Code for models
+// that are no longer offered (and for workspaces from before agents).
+function modelAgent(id) {
+  const m = ((state.settings && state.settings.models) || []).find((m) => m.id === id);
+  return (m && m.agent) || "claude";
+}
+
+function agentName(id) {
+  const a = agents().find((a) => a.id === (id || "claude"));
+  return a ? a.name : "Claude Code";
+}
+
+// agentLabel is how the chat calls the selected workspace's agent.
+function agentLabel() {
+  return state.ws && state.ws.agent === "codex" ? "Codex" : "Claude";
+}
+
+// modelOptions fills a <select> with the models, selecting one: one
+// agent's models, or, without an agent, all of them grouped by agent.
+// Extra options (for example "Default model") come first.
+function modelOptions(select, selected, agent, ...extra) {
   const models = (state.settings && state.settings.models) || [];
-  select.replaceChildren(...models.map((m) => h("option", { value: m.id, text: m.name })));
+  const option = (m) => h("option", { value: m.id, text: m.name });
+  if (agent) {
+    select.replaceChildren(...extra, ...models.filter((m) => (m.agent || "claude") === agent).map(option));
+  } else {
+    select.replaceChildren(
+      ...extra,
+      ...agents().map((a) => h("optgroup", { label: a.name }, ...models.filter((m) => (m.agent || "claude") === a.id).map(option))),
+    );
+  }
   select.value = selected;
+}
+
+// agentDefaultModel is the model a new workspace of an agent starts with:
+// preferred if it is that agent's, else the default model if it is, else
+// the agent's own default.
+function agentDefaultModel(agent, preferred) {
+  const s = state.settings || {};
+  for (const m of [preferred, s.default_model]) if (m && modelAgent(m) === agent) return m;
+  const a = agents().find((a) => a.id === agent);
+  return (a && a.default_model) || s.default_model;
 }
 
 // imageName describes a sandbox image; "" is Mosso's built-in runtime.
@@ -186,11 +228,12 @@ async function loadChecks() {
       h("span", { class: "check-detail", title: detail || "", text: detail || "" }),
       action || null,
     );
-  const [claude, github, vercel, settings] = await Promise.all([
+  const [claude, github, vercel, settings, codex] = await Promise.all([
     api("GET", "/claude/auth").catch((e) => ({ error: e.message })),
     api("GET", "/github/auth").catch((e) => ({ error: e.message })),
     api("GET", "/vercel/auth").catch(() => null),
     api("GET", "/settings").catch(() => null),
+    api("GET", "/codex/auth").catch((e) => ({ error: e.message })),
     loadIntegrations(),
   ]);
   state.github = github;
@@ -205,6 +248,7 @@ async function loadChecks() {
   list.replaceChildren(
     item("Vercel", !noVercel(), noVercel() ? "not configured · read-only" : ""),
     item("Claude", claude.configured, claude.configured ? claude.source : "run mosso auth claude"),
+    item("Codex", codex.configured, codex.configured ? "ChatGPT sign-in" : "run mosso auth codex"),
     item("GitHub", ghOK, ghDetail, ghButton),
   );
   const ghItem = list.lastChild;
@@ -297,7 +341,7 @@ async function submitGitHub(ev) {
 function openSettings(toIntegrations) {
   const s = state.settings;
   if (!s) return;
-  modelOptions($("settings-model"), s.default_model);
+  modelOptions($("settings-model"), s.default_model, "");
   $("settings-image").value = s.default_image || "";
   $("settings-image-help").textContent = `Empty uses Mosso's built-in ${imageName("")} runtime. Otherwise a Vercel Container Registry reference: a repository in Mosso's Vercel project ("my-image:v1"), one shared with your team ("team/project/my-image"), or a Vercel managed image ("vercel/sandbox/universal"). It needs bash, curl and git.`;
   $("settings-setup").value = s.default_setup_script || "";
@@ -859,10 +903,7 @@ async function openSection(sec) {
   $("section-repo").value = start.repo;
   $("section-base").value = start.base;
   const models = s.models || [];
-  $("section-model").replaceChildren(
-    h("option", { value: "", text: `Default model (${modelName(s.default_model)})` }),
-    ...models.map((m) => h("option", { value: m.id, text: m.name })),
-  );
+  modelOptions($("section-model"), "", "", h("option", { value: "", text: `Default model (${modelName(s.default_model)})` }));
   if (start.model && !models.some((m) => m.id === start.model)) $("section-model").append(h("option", { value: start.model, text: start.model + " (no longer offered)" }));
   $("section-model").value = start.model;
   $("section-instructions").value = start.instructions;
@@ -1186,8 +1227,8 @@ function renderHeader() {
   $("ws-branch").textContent = `${ws.base} → ${ws.branch}`;
   $("ws-branch").title = "Base branch → working branch";
   const model = $("ws-model");
-  model.textContent = modelName(ws.model);
-  model.title = ws.model ? `Claude Code runs ${ws.model} in this workspace` : "This workspace predates model selection: Claude Code uses its default model";
+  model.textContent = (ws.agent === "codex" ? "Codex · " : "") + modelName(ws.model);
+  model.title = ws.model ? `${agentName(ws.agent)} runs ${ws.model} in this workspace` : "This workspace predates model selection: Claude Code uses its default model";
   model.classList.remove("hidden");
   // The sandbox environment, if the workspace has a custom one.
   const env = $("ws-env");
@@ -1369,15 +1410,15 @@ function renderWorking() {
         {
           cloning: "Setting up the workspace: cloning the repository…",
           setup: "Running the setup script…",
-          installing: "Setting up the workspace: installing Claude Code and starting the worker…",
-        }[ws.step] || "Setting up the workspace: provisioning the sandbox, cloning and installing Claude Code…";
+          installing: `Setting up the workspace: installing ${agentName(ws.agent)} and starting the worker…`,
+        }[ws.step] || `Setting up the workspace: provisioning the sandbox, cloning and installing ${agentName(ws.agent)}…`;
       if (ws.step === "setup") since = lastEntryOf(["notice"]);
       // A first message given with the workspace waits for the setup.
-      if (lastEntryOf(["user"])) text += " Claude starts on your message when it is ready.";
+      if (lastEntryOf(["user"])) text += ` ${agentLabel()} starts on your message when it is ready.`;
     }
     else if (ws.status === "connecting") text = "Reconnecting to the sandbox after a restart…";
     else if (running) {
-      text = "Claude is working…";
+      text = `${agentLabel()} is working…`;
       since = lastEntryOf(["user"]);
     } else if (state.publishing || (lastEntryOf(["notice"]) || {}).text?.startsWith("Publishing")) {
       text = "Publishing to GitHub…";
@@ -1416,16 +1457,16 @@ function renderWorking() {
     prompt.placeholder = "The workspace is being set up…";
     hint.textContent = "";
   } else if (queues) {
-    prompt.placeholder = "Claude is busy. Send your next message to queue it: queued messages are sent in order, each when Claude has finished the one before.";
+    prompt.placeholder = `${agentLabel()} is busy. Send your next message to queue it: queued messages are sent in order, each when ${agentLabel()} has finished the one before.`;
     hint.textContent = uploading ? "Waiting for attachments…" : "Busy: new messages are queued.";
   } else if (ws && ws.status === "stopped") {
-    prompt.placeholder = "Ask Claude to make a change…  (the stopped sandbox resumes first, which takes a few seconds)";
+    prompt.placeholder = `Ask ${agentLabel()} to make a change…  (the stopped sandbox resumes first, which takes a few seconds)`;
     hint.textContent = "Sandbox stopped; sending resumes it.";
   } else if (busy) {
     prompt.placeholder = "Mosso is reconnecting to the sandbox. You can type your next message.";
     hint.textContent = "Busy";
   } else {
-    prompt.placeholder = "Ask Claude to make a change…  (Enter to send, Shift+Enter for a new line)";
+    prompt.placeholder = `Ask ${agentLabel()} to make a change…  (Enter to send, Shift+Enter for a new line)`;
     hint.textContent = uploading ? "Waiting for attachments…" : state.entries.some((e) => e.type === "user") ? "Follow-ups continue the same conversation." : "";
   }
 }
@@ -1659,7 +1700,7 @@ function renderEntry(e) {
     case "result": {
       const r = e.result;
       if (r.is_error) {
-        box.appendChild(errorBox(r.text || "Claude Code reported an error (" + (r.subtype || "unknown") + ").", r.text));
+        box.appendChild(errorBox(r.text || agentName(state.ws && state.ws.agent) + " reported an error (" + (r.subtype || "unknown") + ").", r.text));
       }
       const bits = [r.is_error ? "Turn failed" : "Done", fmtDuration(r.duration_ms)];
       if (r.num_turns) bits.push(r.num_turns + (r.num_turns === 1 ? " step" : " steps"));
@@ -1854,6 +1895,8 @@ function toolSummary(name, input) {
       return pick("description", "prompt");
     case "TodoWrite":
       return Array.isArray(input.todos) ? `${input.todos.length} items` : "";
+    case "FileChange": // Codex's file edits
+      return Array.isArray(input.changes) ? input.changes.map((c) => relPath(c.path)).join(", ") : "";
     default: {
       const s = Object.values(input).find((v) => typeof v === "string");
       return s ? firstLine(s, 160) : "";
@@ -1915,6 +1958,9 @@ function toolInput(name, input, body) {
     case "Agent":
       label("Prompt");
       body.appendChild(codeBlock(input.prompt));
+      return;
+    case "FileChange":
+      body.appendChild(h("ul", { class: "todo-list" }, ...(input.changes || []).map((c) => h("li", { text: `${c.kind || "update"} ${relPath(c.path)}` }))));
       return;
     default:
       label("Input");
@@ -2392,12 +2438,26 @@ function fillCreate() {
   const start = Sections.startingPoint(sec, state.settings);
   $("create-repo").value = start.repo || (sec ? "" : localStorage.getItem("mosso.lastRepo") || "");
   $("create-base").value = start.base;
-  if (state.settings) modelOptions($("create-model"), start.model);
+  if (state.settings) {
+    const agent = modelAgent(start.model);
+    $("create-agent").replaceChildren(...agents().map((a) => h("option", { value: a.id, text: a.name })));
+    $("create-agent").value = agent;
+    modelOptions($("create-model"), start.model, agent);
+  }
   $("create-image").value = start.image;
   $("create-setup").value = start.setup_script;
   $("create-instructions").value = start.instructions;
   $("create-image").placeholder = imageName("");
   if ($("create-repo").value) loadBranches($("create-repo").value);
+  updateCreateSummary();
+}
+
+// changeCreateAgent shows the chosen agent's models in the New workspace
+// dialog, starting from its default.
+function changeCreateAgent() {
+  const agent = $("create-agent").value;
+  const start = Sections.startingPoint(createSection(), state.settings);
+  modelOptions($("create-model"), agentDefaultModel(agent, start.model), agent);
   updateCreateSummary();
 }
 
@@ -2465,6 +2525,7 @@ function setCreating(on) {
   $("create-repo").disabled = on;
   $("create-base").disabled = on;
   $("create-model").disabled = on;
+  $("create-agent").disabled = on;
   $("create-prompt").disabled = on;
   $("create-image").disabled = on;
   $("create-setup").disabled = on;
@@ -2557,6 +2618,7 @@ function init() {
   $("new-workspace").addEventListener("click", () => openCreate());
   $("empty-new").addEventListener("click", () => openCreate());
   $("create-section").addEventListener("change", fillCreate);
+  $("create-agent").addEventListener("change", changeCreateAgent);
   for (const id of ["create-repo", "create-base", "create-model", "create-image", "create-setup", "create-instructions"]) {
     $(id).addEventListener("input", updateCreateSummary);
     $(id).addEventListener("change", updateCreateSummary);

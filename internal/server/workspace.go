@@ -48,9 +48,14 @@ type workspace struct {
 	Title   string         `json:"title,omitempty"`
 	Dir     string         `json:"dir"`
 	Sandbox vercel.Sandbox `json:"sandbox"`
-	// Model is the Claude model every turn runs with, chosen when the
-	// workspace is created and never changed; empty (Claude Code's
-	// default) for workspaces from before models could be chosen.
+	// Agent is the agent CLI the workspace runs: "claude" (Claude Code)
+	// or "codex" (the Codex CLI), chosen with the model when the
+	// workspace is created and never changed; empty (Claude Code) for
+	// workspaces from before agents could be chosen. See agents.go.
+	Agent string `json:"agent,omitempty"`
+	// Model is the model every turn runs with, chosen when the workspace
+	// is created and never changed; empty (Claude Code's default) for
+	// workspaces from before models could be chosen.
 	Model string `json:"model,omitempty"`
 	// Image is the Vercel Container Registry image the sandbox was created
 	// from, or empty for the built-in runtime. SetupScript ran once after
@@ -410,6 +415,10 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		// section's (or, without one, the defaults) when present. ""
 		// asks for the repository's default branch, the default model,
 		// the built-in runtime, no setup script or no instructions.
+		// Agent ("claude" or "codex") is optional: the model decides
+		// which agent runs; with only an agent, the workspace gets that
+		// agent's default model.
+		Agent        *string `json:"agent"`
 		Base         *string `json:"base"`
 		Model        *string `json:"model"`
 		Image        *string `json:"image"`
@@ -455,10 +464,26 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	if req.Base != nil {
 		base = *req.Base
 	}
+	if req.Agent != nil && *req.Agent != "" && !validAgent(*req.Agent) {
+		writeError(w, http.StatusBadRequest, `agent must be "claude" or "codex"`)
+		return
+	}
 	if req.Model != nil {
-		if model = *req.Model; model == "" {
-			model = defaultModel
+		model = *req.Model
+	}
+	if model == "" || (req.Agent != nil && *req.Agent != "" && req.Model == nil) {
+		// No model chosen, or an agent without a model: the default model,
+		// or the agent's own if the default is another agent's.
+		agent := ""
+		if req.Agent != nil {
+			agent = *req.Agent
 		}
+		model = defaultModelFor(agent, model, defaultModel)
+	}
+	agent, _ := modelAgent(model)
+	if req.Agent != nil && *req.Agent != "" && agent != "" && agent != *req.Agent {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("model %s is not a %s model", model, agentName(*req.Agent)))
+		return
 	}
 	image, script, instructions := cfg.Image, cfg.SetupScript, cfg.Instructions
 	switch maxSeconds := int(vercel.MaxTimeout.Seconds()); {
@@ -471,10 +496,10 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	case req.TimeoutSeconds < 0 || req.TimeoutSeconds > maxSeconds:
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("timeout_seconds must be between 0 and %d", maxSeconds))
 		return
-	case !claude.KnownModel(model) && req.Model == nil && req.SectionID != 0:
+	case !knownModel(model) && req.Model == nil && req.SectionID != 0:
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("the section's model %s is no longer offered: choose another model, or edit the section", model))
 		return
-	case !claude.KnownModel(model):
+	case !knownModel(model):
 		writeError(w, http.StatusBadRequest, "model is not one of the models GET /settings lists")
 		return
 	case len(req.Prompt) > claude.MaxPromptBytes-promptReserve:
@@ -503,12 +528,12 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Without a Claude token the first message could not run: say so
-	// before paying for a sandbox.
-	var token claude.Token
+	// Without the agent's credential the first message could not run:
+	// say so before paying for a sandbox.
+	var token credential
 	if req.Prompt != "" {
 		var ok bool
-		if token, ok = s.loadClaudeToken(w, r); !ok {
+		if token, ok = s.loadCredential(w, r, agent); !ok {
 			return
 		}
 	}
@@ -565,6 +590,7 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		Base:         base,
 		Branch:       github.NewBranchName(),
 		Dir:          path.Join(claude.WorkDir, repoName[strings.IndexByte(repoName, '/')+1:]),
+		Agent:        agent,
 		Model:        model,
 		Image:        image,
 		SetupScript:  script,
@@ -675,7 +701,7 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	// Install Claude Code and start the worker now so the first message is
 	// quick. If either fails, the first message tries again.
 	s.setStep(ws, "installing")
-	_ = s.ensureClaude(ctx, sb.Name, sb.SessionID)
+	_ = s.ensureAgent(ctx, sb.Name, sb.SessionID, agent)
 	if _, err := s.ensureWorker(ctx, sb.Name, sb.SessionID); err != nil {
 		log.Printf("workspace %s: %v", sb.Name, err)
 	}

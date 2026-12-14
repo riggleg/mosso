@@ -13,11 +13,12 @@ Mosso is an experimental, self-hosted Go coding-agent orchestrator. The goal is 
 ## Repository structure
 
 - `cmd/mosso/` — main server entry point.
-- `cmd/mosso-worker/` — the worker that runs inside each workspace's sandbox (currently running Claude Code; Pi later); only modify when the task requires it.
+- `cmd/mosso-worker/` — the worker that runs inside each workspace's sandbox (running Claude Code or Codex; Pi later); only modify when the task requires it.
 - `internal/worker/` — worker implementation shared with the server: event log, HTTP API, Claude Code runner, embedded worker binary (`make worker`).
 - `internal/server/` — HTTP API and server-side coordination, including the SQLite store for workspaces and chats (`store.go`, `migrations.go`); `internal/server/web/` is the embedded browser UI (plain HTML/CSS/JS, no build step).
 - `internal/vercel/` — Vercel Sandbox integration.
 - `internal/claude/` — Claude Code CLI integration (headless runs in a sandbox, subscription token handling).
+- `internal/codex/` — OpenAI Codex CLI integration (install, models, `codex exec --json` parsing, ChatGPT login); the worker runs it in `internal/worker/codex.go`, the server's per-agent code is `internal/server/agents.go` (`docs/codex.md`).
 - `internal/github/` — GitHub integration (clone into a sandbox, publish changes as a pull request via the REST API, token handling).
 - `internal/integration/` — the integration framework: the provider interface (with optional OAuth, selected resources and agent tools), the authorization interface every provider gets credentials through, and host-side credential storage (`docs/integrations.md`). The HTTP API and persistence are in `internal/server/integrations.go`, `integration_oauth.go` and `integration_resources.go`.
 - `internal/google/` — the Google provider: OAuth and token refresh, the Drive and Sheets tools agents call through MCP, and the per-file permission check (`docs/google.md`). `googletest/` is the fake Google its tests and the server's run against. Tool names and schemas are in `internal/worker/tools_google.go`.

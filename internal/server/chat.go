@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/riggleg/mosso/internal/claude"
+	"github.com/riggleg/mosso/internal/codex"
 	"github.com/riggleg/mosso/internal/github"
 	"github.com/riggleg/mosso/internal/worker"
 )
@@ -186,6 +187,14 @@ type turnRun struct {
 	// queued is the queued message the turn sends, if it is one. Its chat
 	// entry is added when the worker has it, and it leaves the queue then.
 	queued *queuedMessage
+	// codexAuth is the Codex login the turn was sent with; retry says it
+	// sends a message again after a login failure (recoverCodexTurn).
+	// Guarded by Server.mu.
+	codexAuth codex.Auth
+	retry     bool
+	// sessionID is the session the turn was sent to resume ("" for a new
+	// one); a retry resumes the same.
+	sessionID string
 	// turn and err are how it ended, for the synchronous endpoint.
 	turn *claude.Turn
 	err  error
@@ -201,7 +210,7 @@ type turnRun struct {
 //
 // userIdx is the chat entry already showing the prompt, or -1 to add one:
 // a workspace created with a first message shows it while it is set up.
-func (s *Server) startTurn(ws *workspace, token claude.Token, prompt string, atts []attachment, sessionID *string, userIdx int) (*turnRun, bool) {
+func (s *Server) startTurn(ws *workspace, token credential, prompt string, atts []attachment, sessionID *string, userIdx int) (*turnRun, bool) {
 	if !s.acquire(ws.Name) {
 		return nil, false
 	}
@@ -214,13 +223,14 @@ func (s *Server) startTurn(ws *workspace, token claude.Token, prompt string, att
 // queued, the turn sends that queued message: no chat entry is added until
 // the worker has it, and the worker runs it once however often it is sent
 // (see worker.Message.Key). Call with s.mu held.
-func (s *Server) beginTurnLocked(ws *workspace, token claude.Token, prompt string, atts []attachment, sessionID *string, userIdx int, queued *queuedMessage) *turnRun {
+func (s *Server) beginTurnLocked(ws *workspace, token credential, prompt string, atts []attachment, sessionID *string, userIdx int, queued *queuedMessage) *turnRun {
 	run := &turnRun{done: make(chan struct{}), userIdx: userIdx, queued: queued}
 	c := ws.chat
 	sid := c.sessionID
 	if sessionID != nil {
 		sid = *sessionID
 	}
+	run.sessionID = sid
 	c.running, c.err = run, ""
 	ws.taskRunning = true
 	if run.userIdx < 0 && queued == nil {
@@ -243,7 +253,13 @@ func (s *Server) beginTurnLocked(ws *workspace, token claude.Token, prompt strin
 				// next start finds out from the worker whether it got the
 				// message (a queued one is sent again if not).
 				run.err = err
-				close(run.done)
+				// The turn may have ended already: the worker can finish it
+				// and the follower record it before its submission returns.
+				select {
+				case <-run.done:
+				default:
+					close(run.done)
+				}
 				return
 			}
 			if run.stopped {
@@ -269,7 +285,7 @@ func (s *Server) beginTurnLocked(ws *workspace, token claude.Token, prompt strin
 
 // submitTurn gets the sandbox and worker ready and hands them the message.
 // From then on the worker runs Claude and the follower records the events.
-func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, token claude.Token, prompt string, atts []attachment, sid string) error {
+func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, token credential, prompt string, atts []attachment, sid string) error {
 	if err := s.connect(ctx, ws); err != nil {
 		return err
 	}
@@ -280,11 +296,22 @@ func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, to
 	if stopped {
 		return errors.New("stopped before it started")
 	}
-	// Claude Code was installed when the workspace was created and the
+	// The agent was installed when the workspace was created and the
 	// install persists with the sandbox; this is a quick check unless the
 	// install failed then.
-	if err := s.ensureClaude(ctx, ws.Name, session); err != nil {
+	agent := agentOf(ws.Agent)
+	if err := s.ensureAgent(ctx, ws.Name, session, agent); err != nil {
 		return err
+	}
+	if agent == agentCodex {
+		// The previous turn may have refreshed the login, which makes the
+		// one loaded with the message stale: take it back, then load the
+		// newest.
+		auth, err := s.freshCodexAuth(ctx, ws.Name, session)
+		if err != nil {
+			return err
+		}
+		token = credential(auth)
 	}
 	s.syncBeforeTurn(ctx, ws)
 	s.mu.Lock()
@@ -295,12 +322,18 @@ func (s *Server) submitTurn(ctx context.Context, ws *workspace, run *turnRun, to
 	}
 	s.mu.Lock()
 	system := workspacePrompt(ws)
+	retry := run.retry
+	if agent == agentCodex {
+		run.codexAuth = codex.Auth(token)
+	}
 	s.mu.Unlock()
 	attsJSON, _ := json.Marshal(atts)
 	if len(atts) == 0 {
 		attsJSON = nil
 	}
 	msg := worker.Message{
+		Agent:        agent,
+		Retry:        retry,
 		Text:         prompt,
 		Attachments:  attsJSON,
 		Prompt:       claudePrompt(prompt, atts),
@@ -388,6 +421,13 @@ func (s *Server) applyEvent(ws *workspace, e worker.Event) {
 	}
 	switch e.Type {
 	case worker.EventUser:
+		if e.Retry {
+			// A message sent again: the chat already shows it.
+			if run != nil && run.taskID == "" {
+				run.taskID = e.TaskID
+			}
+			break
+		}
 		if run != nil && (run.taskID == "" || run.taskID == e.TaskID) && run.userIdx >= 0 && run.userIdx < len(c.entries) && c.entries[run.userIdx].Seq == 0 {
 			c.entries[run.userIdx].Seq = e.Seq // the entry Mosso added when submitting
 			if run.taskID == "" {
@@ -480,6 +520,18 @@ func (s *Server) applyEvent(ws *workspace, e worker.Event) {
 		if run != nil {
 			run.err = errors.New(e.Text)
 		}
+		if e.Reason == worker.ReasonCodexAuth && run != nil {
+			// Codex did nothing; the thread it may have started is empty, so
+			// the conversation continues from where the turn was sent.
+			c.sessionID = run.sessionID
+		}
+		if e.Reason == worker.ReasonCodexAuth && run != nil && run.codexAuth != "" && !run.retry &&
+			run.userIdx >= 0 && run.userIdx < len(c.entries) && s.vercel != nil {
+			// Codex's login failed before it did anything: a newer login
+			// may exist (once only, so a bad login cannot loop).
+			u := c.entries[run.userIdx]
+			go s.recoverCodexTurn(ws, run.codexAuth, run.sessionID, run.userIdx, u.Text, u.Attachments)
+		}
 		s.finishTurnLocked(ws, run)
 	case worker.EventStopped:
 		log.Printf("claude in workspace %s: stopped by the user", ws.Name)
@@ -509,6 +561,18 @@ func (s *Server) applyEvent(ws *workspace, e worker.Event) {
 	if e.Terminal() || e.Type == worker.EventSession || e.Type == worker.EventUser {
 		s.persistLocked(ws)
 	}
+	if e.Terminal() && agentOf(ws.Agent) == agentCodex && s.vercel != nil {
+		// Codex may have refreshed its login during the turn: store the
+		// new one at once, so other workspaces get it.
+		go s.collectCodexAuthAfterTurn(ws.Name, ws.Sandbox.SessionID)
+	}
+}
+
+// collectCodexAuthAfterTurn runs collectCodexAuth in the background.
+func (s *Server) collectCodexAuthAfterTurn(name, sandboxSession string) {
+	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
+	defer cancel()
+	s.collectCodexAuth(ctx, name, sandboxSession)
 }
 
 // finishTurnLocked frees the workspace once its turn has ended, and sends
@@ -579,7 +643,7 @@ func (s *Server) acceptMessage(w http.ResponseWriter, name string, req messageRe
 // startTurnWithAttachments resolves a message's attachments and starts its
 // turn, or writes an error. It does not queue: while queued messages wait,
 // the workspace is busy for it.
-func (s *Server) startTurnWithAttachments(w http.ResponseWriter, name string, token claude.Token, req messageRequest, sessionID *string) (*turnRun, bool) {
+func (s *Server) startTurnWithAttachments(w http.ResponseWriter, name string, token credential, req messageRequest, sessionID *string) (*turnRun, bool) {
 	live, atts, ok := s.acceptMessage(w, name, req)
 	if !ok {
 		return nil, false
@@ -771,7 +835,7 @@ func (s *Server) workspaceChat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	token, ok := s.loadClaudeToken(w, r)
+	token, ok := s.loadCredential(w, r, agentOf(ws.Agent))
 	if !ok {
 		return
 	}

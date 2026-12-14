@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"time"
-
-	"github.com/riggleg/mosso/internal/claude"
 )
 
 // Messages sent while Claude is working wait in the workspace's queue and
@@ -140,7 +138,7 @@ func (s *Server) dispatchQueue(ws *workspace) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
-	token, _, err := s.claudeToken(ctx)
+	token, _, err := s.agentCredential(ctx, agentOf(ws.Agent))
 	cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -166,7 +164,7 @@ func (s *Server) dispatchQueue(ws *workspace) {
 // queues it if Claude (or a publish) is busy or earlier messages are queued,
 // paused or not, so the order holds. A queued message is saved before the answer, and is
 // not queued if it cannot be.
-func (s *Server) sendOrQueue(w http.ResponseWriter, name string, token claude.Token, req messageRequest) {
+func (s *Server) sendOrQueue(w http.ResponseWriter, name string, token credential, req messageRequest) {
 	ws, atts, ok := s.acceptMessage(w, name, req)
 	if !ok {
 		return

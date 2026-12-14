@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -717,6 +718,9 @@ type fakeClaudeRunner struct {
 	// events, if set, are emitted after the first tool result, for
 	// example tool results carrying images.
 	events []claude.Event
+	// badLogin, if set, is a Codex login that fails at once, as Codex does
+	// when another sandbox used its refresh token (worker.ReasonCodexAuth).
+	badLogin string
 }
 
 // toolAnswer is what one tool call returned to the fake Claude.
@@ -769,8 +773,12 @@ func call(name, args string) worker.CallRequest {
 func (fc *fakeClaudeRunner) run(ctx context.Context, msg worker.Message, emit func(worker.Event), workerURL string) (*claude.Turn, error) {
 	fc.mu.Lock()
 	fc.tasks = append(fc.tasks, msg)
-	block, started, fail, calls, gate, extra := fc.block, fc.started, fc.fail, fc.toolCalls, fc.gate, fc.events
+	block, started, fail, calls, gate, extra, badLogin := fc.block, fc.started, fc.fail, fc.toolCalls, fc.gate, fc.events, fc.badLogin
 	fc.mu.Unlock()
+	if badLogin != "" && msg.Agent == worker.AgentCodex && msg.Token == badLogin {
+		emit(worker.Event{Type: worker.EventSession, SessionID: "0199a213-81c0-7800-8aa1-000000000bad"})
+		return nil, &worker.ReasonError{Reason: worker.ReasonCodexAuth, Err: errors.New("codex: Your access token could not be refreshed. Please log out and sign in again.")}
+	}
 	if started != nil {
 		started <- struct{}{}
 	}

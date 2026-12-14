@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/riggleg/mosso/internal/claude"
 	"github.com/riggleg/mosso/internal/github"
 	"github.com/riggleg/mosso/internal/integration"
 	"github.com/riggleg/mosso/internal/vercel"
@@ -110,7 +109,7 @@ func (s *Server) Restore(ctx context.Context, dbPath, legacyDir string) error {
 	// means no default.
 	s.defaultSection, _ = strconv.ParseInt(defaultSection, 10, 64)
 	switch {
-	case claude.KnownModel(model):
+	case knownModel(model):
 		s.defaultModel = model
 	case model != "":
 		log.Printf("the saved default model %q is no longer offered; using %s until another is chosen", model, s.defaultModel)
@@ -183,7 +182,7 @@ func legacyOwned(rec workspaceRecord) []string {
 // lists it. It does not contact the sandbox; reconnect does.
 func (s *Server) loadWorkspace(rec workspaceRecord) (*workspace, error) {
 	ws := &workspace{
-		Name: rec.Name, Repo: rec.Repo, Base: rec.Base, BaseSHA: rec.BaseSHA, Branch: rec.Branch, Dir: rec.Dir, Model: rec.Model,
+		Name: rec.Name, Repo: rec.Repo, Base: rec.Base, BaseSHA: rec.BaseSHA, Branch: rec.Branch, Dir: rec.Dir, Agent: rec.Agent, Model: rec.Model,
 		Image: rec.Image, SetupScript: rec.SetupScript, Instructions: rec.Instructions, SectionID: rec.SectionID,
 		Sandbox: rec.Sandbox, ExpiresAt: rec.ExpiresAt, PullRequest: rec.PullRequest, CreatedAt: rec.CreatedAt,
 		ArchivedAt:   rec.ArchivedAt,
@@ -354,7 +353,7 @@ func (s *Server) sendQueuedPrompt(ctx context.Context, ws *workspace) {
 	// Saved as running if Mosso stopped while submitting; nothing runs.
 	s.finishTurnLocked(ws, nil)
 	s.mu.Unlock()
-	token, _, err := s.claudeToken(ctx)
+	token, _, err := s.agentCredential(ctx, agentOf(ws.Agent))
 	if err == nil {
 		log.Printf("workspace %s: sending the first message, which had not reached the worker before Mosso stopped", ws.Name)
 		if _, ok := s.startTurn(ws, token, prompt, nil, nil, idx); ok {
@@ -451,7 +450,7 @@ func (s *Server) resume(ctx context.Context, ws *workspace) error {
 	}
 	ws.attachDirReady = false
 	s.sandboxes[ws.Name] = *sb
-	delete(s.claudeInstalled, ws.Name) // the install script is idempotent and quick
+	s.forgetInstallsLocked(ws.Name) // the install script is idempotent and quick
 	if ws.git != nil {
 		ws.git.SetSandboxSession(sb.SessionID)
 	}
@@ -726,6 +725,7 @@ func (s *Server) saveLocked(ws *workspace) error {
 		CreatedAt:    ws.CreatedAt, ArchivedAt: ws.ArchivedAt,
 		workspaceState: workspaceState{
 			BaseSHA: ws.BaseSHA, Dir: ws.Dir, Sandbox: ws.Sandbox, ExpiresAt: ws.ExpiresAt, PullRequest: ws.PullRequest,
+			Agent:  ws.Agent,
 			Pushed: ws.pushed, SessionID: ws.chat.sessionID, LastSeq: ws.lastSeq, TaskRunning: ws.taskRunning,
 			QueuedPrompt: ws.queuedPrompt, PullRequests: ws.PullRequests, Branches: ws.branches,
 			Queue: ws.Queue, QueuePaused: ws.QueuePaused, Title: ws.Title,

@@ -6,28 +6,93 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 
 	"github.com/riggleg/mosso/internal/claude"
+	"github.com/riggleg/mosso/internal/codex"
 	"github.com/riggleg/mosso/internal/github"
+	"github.com/riggleg/mosso/internal/integration"
 	"github.com/riggleg/mosso/internal/keychain"
+	"github.com/riggleg/mosso/internal/server"
 	"golang.org/x/term"
 )
 
-const authUsage = "usage: mosso auth claude|github"
+const authUsage = "usage: mosso auth claude|codex [--device-auth]|github"
 
-// runAuth implements `mosso auth claude` and `mosso auth github`.
+// runAuth implements `mosso auth claude`, `mosso auth codex` and
+// `mosso auth github`.
 func runAuth(ctx context.Context, args []string) error {
-	if len(args) != 1 {
-		return errors.New(authUsage)
-	}
-	switch args[0] {
-	case "claude":
+	switch {
+	case len(args) == 1 && args[0] == "claude":
 		return authClaude(ctx)
-	case "github":
+	case len(args) == 1 && args[0] == "github":
 		return authGitHub(ctx)
+	case len(args) >= 1 && args[0] == "codex":
+		device := false
+		for _, a := range args[1:] {
+			if a != "--device-auth" {
+				return errors.New(authUsage)
+			}
+			device = true
+		}
+		return authCodex(ctx, device)
 	}
 	return errors.New(authUsage)
+}
+
+// authCodex signs in to ChatGPT for Mosso with the official `codex login`
+// flow and stores the login in Mosso's secret store (the macOS Keychain,
+// or encrypted files under MOSSO_SECRETS_KEY elsewhere). Codex runs with a
+// temporary CODEX_HOME, so the login is Mosso's own: it does not touch, or
+// share refresh tokens with, the Codex login on this machine. The
+// temporary copy is removed afterwards.
+func authCodex(ctx context.Context, deviceAuth bool) error {
+	path, err := exec.LookPath("codex")
+	if err != nil {
+		return errors.New("the Codex CLI is not installed on this machine: install it (`npm install -g @openai/codex` or `brew install --cask codex`), then run `mosso auth codex` again")
+	}
+	dbPath, err := server.DBPath()
+	if err != nil {
+		return err
+	}
+	secrets := integration.DefaultSecretStore(filepath.Dir(dbPath))
+	if err := secrets.Ready(); err != nil {
+		return fmt.Errorf("Mosso cannot store the Codex login: %w", err)
+	}
+	home, err := os.MkdirTemp("", "mosso-codex-login-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(home)
+
+	fmt.Println("Sign in with your ChatGPT account in the browser window Codex opens (Plus, Pro, Business, Edu or Enterprise).")
+	// The override goes before the subcommand: it is one of codex's own
+	// options. File storage makes the login readable to Mosso, never the
+	// OS keyring.
+	args := []string{"-c", `cli_auth_credentials_store="file"`, "login"}
+	if deviceAuth {
+		args = append(args, "--device-auth")
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("codex login: %w", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "auth.json"))
+	if err != nil {
+		return fmt.Errorf("codex login did not save a login: %w", err)
+	}
+	auth, err := codex.ParseAuth(string(raw))
+	if err != nil {
+		return err
+	}
+	if err := secrets.Set(ctx, codex.SecretName, integration.Credential(auth.Reveal())); err != nil {
+		return fmt.Errorf("store the Codex login: %w", err)
+	}
+	fmt.Printf("Codex login stored in %s. Running Mosso servers use it from the next message; no restart needed.\n", secrets.Describe())
+	return nil
 }
 
 // authClaude generates a Claude Code token with the official

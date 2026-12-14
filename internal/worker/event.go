@@ -72,12 +72,23 @@ type Event struct {
 	// files attached to a user message, stored and returned as is.
 	Attachments json.RawMessage `json:"attachments,omitempty"`
 	// Key is the user message's Message.Key, if it had one.
-	Key       string        `json:"key,omitempty"`
+	Key string `json:"key,omitempty"`
+	// Retry marks the user event of a message sent again (Message.Retry).
+	Retry bool `json:"retry,omitempty"`
+	// Reason, on an error event, says why in a way the server acts on:
+	// ReasonCodexAuth.
+	Reason    string        `json:"reason,omitempty"`
 	Event     *claude.Event `json:"event,omitempty"`
 	Result    *Result       `json:"result,omitempty"`
 	SessionID string        `json:"session_id,omitempty"`
 	Call      *ToolCall     `json:"call,omitempty"`
 }
+
+// ReasonCodexAuth is the reason of an error event when Codex's login did
+// not work before Codex did anything, for example because another sandbox
+// refreshed the login and so invalidated its refresh token. Sending the
+// message again with a newer login does not repeat any work.
+const ReasonCodexAuth = "codex_auth"
 
 // ToolCall is a tool call in a tool_call event, or its outcome in a
 // tool_result event.
@@ -127,8 +138,18 @@ type Status struct {
 	PendingCalls []string `json:"pending_calls,omitempty"`
 }
 
-// Message is the body of POST /messages: one prompt for Claude Code.
+// Agents a message can be for.
+const (
+	AgentClaude = "claude"
+	AgentCodex  = "codex"
+)
+
+// Message is the body of POST /messages: one prompt for the workspace's
+// agent.
 type Message struct {
+	// Agent is the agent CLI that runs the message: AgentClaude (also
+	// when empty, as before agents could be chosen) or AgentCodex.
+	Agent string `json:"agent,omitempty"`
 	// Text is what the user typed; it is recorded as the user event.
 	Text        string          `json:"text"`
 	Attachments json.RawMessage `json:"attachments,omitempty"`
@@ -140,12 +161,19 @@ type Message struct {
 	// Dir is the absolute working directory for Claude Code.
 	Dir          string `json:"dir"`
 	SystemPrompt string `json:"system_prompt,omitempty"`
-	// Model is the Claude model to run (claude --model); empty uses
-	// Claude Code's default.
+	// Model is the model to run (claude --model, codex --model); empty
+	// uses the agent's default.
 	Model string `json:"model,omitempty"`
-	// Token is the Claude Code OAuth token for this task. The worker
-	// holds it in memory for the task only and never writes it to disk.
+	// Token is the agent's credential for this task: Claude Code's OAuth
+	// token, or the content of Codex's auth.json (a ChatGPT login). The
+	// worker holds it in memory for the task only. It never writes the
+	// Claude token to disk; Codex reads its login from auth.json, which
+	// exists only while Codex runs (see codex.go).
 	Token string `json:"token"`
+	// Retry says the message is one Mosso already sent, which failed
+	// before the agent did anything (ReasonCodexAuth): its user event is
+	// marked, so the chat does not show the message twice.
+	Retry bool `json:"retry,omitempty"`
 	// Key, if set, makes sending the message idempotent: the worker runs
 	// a message with a given key once, however often it is sent (see
 	// Accepted.Duplicate). Mosso keys the messages it queues.
