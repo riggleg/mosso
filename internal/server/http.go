@@ -92,6 +92,9 @@ type Server struct {
 	// codexAuthMu orders taking refreshed Codex logins from workers,
 	// storing them and loading the login for a turn (see agents.go).
 	codexAuthMu sync.Mutex
+	// codexSignIn is the Codex sign-in started in Settings, in progress or
+	// failed; nil if none (see codex_login.go). Guarded by mu.
+	codexSignIn *codexSignIn
 	// oauthClientMu lets one change of an OAuth client entered in
 	// Settings happen at a time (see integration_client.go).
 	oauthClientMu sync.Mutex
@@ -191,6 +194,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /vercel/auth", s.vercelAuthStatus)
 	mux.HandleFunc("GET /claude/auth", s.claudeAuthStatus)
 	mux.HandleFunc("GET /codex/auth", s.codexAuthStatus)
+	mux.HandleFunc("DELETE /codex/auth", s.disconnectCodex)
+	mux.HandleFunc("POST /codex/auth/login", s.startCodexLogin)
+	mux.HandleFunc("DELETE /codex/auth/login", s.cancelCodexLogin)
 	mux.HandleFunc("POST /sandboxes/{name}/claude/messages", s.requireVercel(s.claudeMessage))
 	mux.HandleFunc("GET /github/auth", s.githubAuthStatus)
 	mux.HandleFunc("POST /github/auth", s.githubConnect)

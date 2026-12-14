@@ -444,3 +444,13 @@ button.thumb { cursor: zoom-in; }
 .shot .sub { color: var(--muted); font-size: 11.5px; }
 .shot.gone { opacity: .75; }
 .md-img-missing { color: var(--muted); font-style: italic; }
+
+/* Codex sign-in in Settings */
+.codex-auth { margin-bottom: 12px; font-size: 13px; }
+.codex-status { margin: 0 0 8px; }
+.codex-status .check-ok { color: var(--ok); }
+.codex-status .check-bad { color: var(--danger); }
+.codex-actions { display: flex; gap: 8px; }
+.codex-device { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-soft); }
+.codex-device p { margin: 0 0 8px; }
+.codex-device .device-code { font-size: 18px; font-weight: 600; letter-spacing: 0.08em; margin-right: 4px; }

@@ -239,6 +239,7 @@ async function loadChecks() {
   state.github = github;
   state.vercel = vercel;
   state.settings = settings;
+  state.codex = codex;
   const ghOK = github.configured && !github.error;
   let ghDetail = !github.configured ? "not connected" : github.login ? "@" + github.login : "token problem";
   if (ghOK && github.kind === "classic") ghDetail += " · broad access";
@@ -248,7 +249,12 @@ async function loadChecks() {
   list.replaceChildren(
     item("Vercel", !noVercel(), noVercel() ? "not configured · read-only" : ""),
     item("Claude", claude.configured, claude.configured ? claude.source : "run mosso auth claude"),
-    item("Codex", codex.configured, codex.configured ? "ChatGPT sign-in" : "run mosso auth codex"),
+    item(
+      "Codex",
+      codex.configured,
+      codex.configured ? "ChatGPT sign-in" : "not signed in",
+      h("button", { type: "button", class: "small check-action", text: codex.configured ? "Manage" : "Sign in", onclick: () => openSettings("codex") }),
+    ),
     item("GitHub", ghOK, ghDetail, ghButton),
   );
   const ghItem = list.lastChild;
@@ -337,7 +343,7 @@ async function submitGitHub(ev) {
 // ---------- settings for new workspaces ----------
 
 // openSettings opens the Settings dialog; toIntegrations scrolls to its
-// Integrations part.
+// Integrations part (true) or its Codex part ("codex").
 function openSettings(toIntegrations) {
   const s = state.settings;
   if (!s) return;
@@ -350,8 +356,12 @@ function openSettings(toIntegrations) {
   $("integrations-error").classList.add("hidden");
   $("integrations-note").classList.add("hidden");
   renderIntegrationSettings();
+  codexError("");
+  renderCodexAuth(state.codex || { configured: false });
+  loadCodexAuth();
   $("settings-dialog").showModal();
   if (toIntegrations === true) $("integrations-heading").scrollIntoView();
+  else if (toIntegrations === "codex") $("codex-heading").scrollIntoView();
   else $("settings-model").focus();
   // Another page may have connected or revoked accounts meanwhile. Only
   // then redraw, so a form being filled in is left alone.
@@ -376,6 +386,117 @@ async function submitSettings(ev) {
     err.textContent = e.message;
     err.classList.remove("hidden");
     $("settings-submit").disabled = false;
+  }
+}
+
+// ---------- Codex sign-in ----------
+
+// A sign-in started here runs Codex's device code flow on Mosso's machine:
+// the page shows the URL and code, and polls GET /codex/auth until the
+// login is stored (or the sign-in failed or was cancelled).
+
+let codexTimer = null;
+
+async function loadCodexAuth() {
+  clearTimeout(codexTimer);
+  codexTimer = null;
+  try {
+    renderCodexAuth(await api("GET", "/codex/auth"));
+  } catch (e) {
+    codexError(e.message);
+  }
+}
+
+function codexError(msg) {
+  const err = $("codex-error");
+  err.textContent = msg || "";
+  err.classList.toggle("hidden", !msg);
+}
+
+async function codexAction(method, path, button) {
+  codexError("");
+  if (button) button.disabled = true;
+  try {
+    await api(method, path);
+  } catch (e) {
+    codexError(e.message);
+  }
+  await loadCodexAuth();
+}
+
+function renderCodexAuth(st) {
+  const before = state.codex;
+  state.codex = st;
+  const login = st.login;
+  const pending = login && (login.state === "waiting" || login.state === "starting");
+  clearTimeout(codexTimer);
+  codexTimer = pending && $("settings-dialog").open ? setTimeout(loadCodexAuth, 2000) : null;
+  // Signed in or out: the sidebar says so too.
+  if (before && before.configured !== st.configured) loadChecks();
+  if (login && login.state === "failed") codexError("Codex sign-in failed: " + login.error);
+  else if (pending || st.configured) codexError("");
+
+  const button = (text, onclick, cls) => h("button", { type: "button", class: "small " + (cls || ""), text, onclick });
+  const status = h(
+    "p",
+    { class: "codex-status" },
+    h("span", { class: st.configured ? "check-ok" : "check-bad", text: st.configured ? "●" : "○" }),
+    " ",
+    st.configured ? "Signed in with ChatGPT" : "Not signed in",
+    st.configured
+      ? h("span", {
+          class: "muted",
+          text: ` · ${st.source}` + (st.last_refresh ? ` · refreshed ${new Date(st.last_refresh).toLocaleDateString()}` : ""),
+        })
+      : null,
+  );
+  let body;
+  if (pending) {
+    const cancel = button("Cancel", (e) => codexAction("DELETE", "/codex/auth/login", e.target));
+    if (login.state === "starting") {
+      body = h("div", { class: "codex-device" }, h("p", { class: "muted", text: "Starting codex login…" }), cancel);
+    } else {
+      const url = /^https:\/\//.test(login.url) ? login.url : "";
+      const expires = login.expires_at ? new Date(login.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+      body = h(
+        "div",
+        { class: "codex-device" },
+        h("p", {}, "1. Open ", url ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: url }) : "Codex's link", " and sign in with your ChatGPT account."),
+        h("p", {}, "2. Enter this one-time code: ", h("code", { class: "device-code", text: login.code }), window.copyButton ? window.copyButton(login.code) : null),
+        h("p", {
+          class: "muted small-text",
+          text: (expires ? `The code expires at ${expires}. ` : "") + "This page updates once you are signed in. Only enter a code you started here.",
+        }),
+        cancel,
+      );
+    }
+  } else {
+    body = h(
+      "div",
+      { class: "codex-actions" },
+      button(st.configured ? "Sign in again" : "Sign in with ChatGPT", (e) => startCodexLogin(e.target), st.configured ? "" : "primary"),
+      st.configured
+        ? button("Disconnect", (e) => {
+            if (confirm("Disconnect Codex?\n\nMosso deletes its stored ChatGPT login. Codex workspaces cannot run until you sign in again; a turn already running finishes with the login it has.")) {
+              codexAction("DELETE", "/codex/auth", e.target);
+            }
+          })
+        : null,
+    );
+  }
+  $("codex-auth").replaceChildren(status, body);
+}
+
+async function startCodexLogin(button) {
+  codexError("");
+  button.disabled = true;
+  button.textContent = "Starting…";
+  try {
+    const login = await api("POST", "/codex/auth/login", {});
+    renderCodexAuth({ ...state.codex, login });
+  } catch (e) {
+    codexError(e.message);
+    await loadCodexAuth();
   }
 }
 
@@ -2657,6 +2778,8 @@ function init() {
   $("github-form").addEventListener("submit", submitGitHub);
   $("settings-form").addEventListener("submit", submitSettings);
   $("settings-cancel").addEventListener("click", () => $("settings-dialog").close());
+  // Polling stops with the dialog; the sign-in itself goes on in Mosso.
+  $("settings-dialog").addEventListener("close", () => clearTimeout(codexTimer));
   $("github-cancel").addEventListener("click", closeGitHub);
   $("github-dialog").addEventListener("close", () => ($("github-token").value = ""));
   $("stop").addEventListener("click", stopTurn);

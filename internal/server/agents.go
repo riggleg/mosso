@@ -204,8 +204,9 @@ func (s *Server) ensureAgent(ctx context.Context, name, sandboxSession, agent st
 }
 
 // The Codex login is a ChatGPT sign-in made for Mosso by `mosso auth
-// codex`: the auth.json Codex wrote, kept in the host's secret store
-// (the macOS Keychain, or encrypted files; see integration.SecretStore).
+// codex` or by Sign in in Settings (codex_login.go): the auth.json Codex
+// wrote, kept in the host's secret store (the macOS Keychain, or encrypted
+// files; see integration.SecretStore).
 // Each turn hands it to the sandbox; when Codex refreshes its tokens
 // (about weekly), the worker keeps the new login until Mosso has stored it
 // in place of the old one, whose refresh token no longer works, and said
@@ -241,18 +242,20 @@ func (s *Server) loadCodexAuth(ctx context.Context) (codex.Auth, string, error) 
 // the user signed in again since. Call with s.codexAuthMu held.
 func (s *Server) saveRefreshedCodexAuthLocked(ctx context.Context, auth codex.Auth) error {
 	cur, _, err := s.loadCodexAuth(ctx)
-	if err != nil && !errors.Is(err, codex.ErrNoAuth) {
+	if err == codex.ErrNoAuth { //nolint:errorlint // only the unwrapped error means nothing is stored
+		// Signed out (Disconnect in Settings): the refreshed login is
+		// dropped, and the worker forgets it.
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if cur != "" && !auth.NewerThan(cur) {
+	if !auth.NewerThan(cur) {
 		return nil
 	}
 	s.mu.Lock()
 	secrets := s.secrets
 	s.mu.Unlock()
-	if secrets == nil {
-		return codex.ErrNoAuth
-	}
 	return secrets.Set(ctx, codex.SecretName, integration.Credential(auth.Reveal()))
 }
 
@@ -331,7 +334,7 @@ func (s *Server) collectAllCodexAuthLocked(ctx context.Context) {
 
 // codexAuthHelp is said in the chat when Codex's login failed and Mosso
 // found no newer one to try.
-const codexAuthHelp = "Codex could not use its ChatGPT login. Another workspace has probably refreshed it and is still working: Mosso picks up the new login when that workspace's turn ends, and uses the newest login for your next message. If this keeps happening, run `mosso auth codex` to sign in again."
+const codexAuthHelp = "Codex could not use its ChatGPT login. Another workspace has probably refreshed it and is still working: Mosso picks up the new login when that workspace's turn ends, and uses the newest login for your next message. If this keeps happening, sign in again (Codex in Settings, or `mosso auth codex`)."
 
 // recoverCodexTurn runs a message again whose turn failed because Codex's
 // login did not work before Codex did anything (worker.ReasonCodexAuth),
@@ -372,16 +375,24 @@ func (s *Server) recoverCodexTurn(ws *workspace, sent codex.Auth, sessionID stri
 }
 
 // codexAuthStatus reports whether a Codex login is available and where it
-// is kept (GET /codex/auth). It never returns the login.
+// is kept, and the sign-in in progress, if any (GET /codex/auth). It never
+// returns the login.
 func (s *Server) codexAuthStatus(w http.ResponseWriter, r *http.Request) {
 	auth, source, err := s.loadCodexAuth(r.Context())
+	out := map[string]any{"configured": err == nil}
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"configured": false, "error": err.Error()})
-		return
+		out["error"] = err.Error()
+	} else {
+		out["source"] = source
+		if t := auth.LastRefresh(); !t.IsZero() {
+			out["last_refresh"] = t
+		}
 	}
-	out := map[string]any{"configured": true, "source": source}
-	if t := auth.LastRefresh(); !t.IsZero() {
-		out["last_refresh"] = t
+	// A sign-in started in Settings, with its URL and code.
+	s.mu.Lock()
+	if l := s.codexSignIn; l != nil {
+		out["login"] = l.view()
 	}
+	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, out)
 }

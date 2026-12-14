@@ -48,8 +48,7 @@ func runAuth(ctx context.Context, args []string) error {
 // share refresh tokens with, the Codex login on this machine. The
 // temporary copy is removed afterwards.
 func authCodex(ctx context.Context, deviceAuth bool) error {
-	path, err := exec.LookPath("codex")
-	if err != nil {
+	if _, err := exec.LookPath("codex"); err != nil {
 		return errors.New("the Codex CLI is not installed on this machine: install it (`npm install -g @openai/codex` or `brew install --cask codex`), then run `mosso auth codex` again")
 	}
 	dbPath, err := server.DBPath()
@@ -60,31 +59,8 @@ func authCodex(ctx context.Context, deviceAuth bool) error {
 	if err := secrets.Ready(); err != nil {
 		return fmt.Errorf("Mosso cannot store the Codex login: %w", err)
 	}
-	home, err := os.MkdirTemp("", "mosso-codex-login-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(home)
-
 	fmt.Println("Sign in with your ChatGPT account in the browser window Codex opens (Plus, Pro, Business, Edu or Enterprise).")
-	// The override goes before the subcommand: it is one of codex's own
-	// options. File storage makes the login readable to Mosso, never the
-	// OS keyring.
-	args := []string{"-c", `cli_auth_credentials_store="file"`, "login"}
-	if deviceAuth {
-		args = append(args, "--device-auth")
-	}
-	cmd := exec.CommandContext(ctx, path, args...)
-	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("codex login: %w", err)
-	}
-	raw, err := os.ReadFile(filepath.Join(home, "auth.json"))
-	if err != nil {
-		return fmt.Errorf("codex login did not save a login: %w", err)
-	}
-	auth, err := codex.ParseAuth(string(raw))
+	auth, err := codex.Login(ctx, deviceAuth, os.Stdin, os.Stdout)
 	if err != nil {
 		return err
 	}
