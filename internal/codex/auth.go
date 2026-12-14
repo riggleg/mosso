@@ -18,7 +18,7 @@ const SecretName = "codex-auth"
 const MaxAuthBytes = 16 << 10
 
 // ErrNoAuth means Mosso has no Codex login.
-var ErrNoAuth = errors.New("no Codex login configured: run `mosso auth codex` to sign in with ChatGPT")
+var ErrNoAuth = errors.New("no Codex login configured: sign in with ChatGPT in Settings, or run `mosso auth codex`")
 
 // Auth is the content of the auth.json that `codex login` writes for a
 // ChatGPT sign-in: an access token, an ID token and a refresh token. Codex
@@ -66,9 +66,9 @@ func ParseAuth(raw string) (Auth, error) {
 	}
 	if f.AuthMode == "apikey" || f.Tokens == nil || f.Tokens.RefreshToken == "" || f.Tokens.AccessToken == "" {
 		if f.AuthMode == "apikey" || (f.APIKey != nil && *f.APIKey != "") {
-			return "", errors.New("this Codex login uses an OpenAI API key; Mosso uses a ChatGPT sign-in, so subscription use is not billed per token: run `mosso auth codex`")
+			return "", errors.New("this Codex login uses an OpenAI API key; Mosso uses a ChatGPT sign-in, so subscription use is not billed per token: sign in with ChatGPT in Settings, or run `mosso auth codex`")
 		}
-		return "", errors.New("the Codex auth.json has no ChatGPT tokens: sign in again with `mosso auth codex`")
+		return "", errors.New("the Codex auth.json has no ChatGPT tokens: sign in again in Settings, or with `mosso auth codex`")
 	}
 	return Auth(raw), nil
 }

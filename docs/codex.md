@@ -15,16 +15,26 @@ for each agent.
 
 ## Setup
 
-1. Install the Codex CLI on your machine (`npm install -g @openai/codex` or
-   `brew install --cask codex`).
-2. Sign in for Mosso:
+1. Install the Codex CLI on the machine that runs Mosso (`npm install -g
+   @openai/codex` or `brew install --cask codex`).
+2. Sign in for Mosso, in the web UI or in a terminal:
 
-   ```bash
-   go run ./cmd/mosso auth codex            # opens the browser
-   go run ./cmd/mosso auth codex --device-auth   # on a machine without a browser
-   ```
+   - **Settings → Codex → Sign in with ChatGPT** (or **Sign in** next to
+     Codex in the sidebar). Mosso runs `codex login --device-auth` on its
+     machine and shows the verification URL and one-time code Codex prints.
+     Open the URL, sign in with your ChatGPT account and enter the code
+     (it expires after 15 minutes); the page updates by itself once Codex
+     has saved the login. **Cancel** stops the sign-in. If Codex fails
+     (for example, device code sign-in is not enabled for your ChatGPT
+     workspace), its message is shown; use the terminal then.
+   - In a terminal:
 
-   This runs `codex login` with a temporary `CODEX_HOME`, so the login is
+     ```bash
+     go run ./cmd/mosso auth codex            # opens the browser
+     go run ./cmd/mosso auth codex --device-auth   # on a machine without a browser
+     ```
+
+   Both run `codex login` with a temporary `CODEX_HOME`, so the login is
    **Mosso's own**: it does not reuse or disturb the Codex login on your
    machine (the two would otherwise invalidate each other's refresh
    tokens). Mosso reads the `auth.json` that `codex login` wrote, stores it
@@ -36,10 +46,28 @@ for each agent.
 3. The sidebar shows **Codex ● ChatGPT sign-in**. Create a workspace and pick
    *Codex* as its agent.
 
-To sign in again (another account, or after the login stopped working), run
-`mosso auth codex` again: it replaces the stored login. `GET /codex/auth`
-reports whether there is one (`{"configured": true, "source": …,
-"last_refresh": …}`), never the login itself.
+To sign in again (another account, or after the login stopped working), use
+**Sign in again** in Settings or run `mosso auth codex` again: the new login
+replaces the stored one. **Disconnect** in Settings deletes the stored
+login; Codex workspaces cannot run until you sign in again. A turn that is
+already running finishes with the login its sandbox has, and a login that
+sandbox refreshed is then dropped instead of stored. Disconnecting does not
+sign the login out at OpenAI: to revoke it, sign out of its sessions in your
+ChatGPT account's security settings.
+
+The API behind Settings:
+
+| Request | Does |
+| --- | --- |
+| `GET /codex/auth` | whether there is a login (`{"configured": true, "source": …, "last_refresh": …}`), never the login itself; and the sign-in started in Settings, if any: `"login": {"state": "starting" \| "waiting" \| "failed", "url", "code", "expires_at", "error"}` |
+| `POST /codex/auth/login` | starts a device code sign-in, or returns the one in progress; answers with its `login` once Codex printed the code |
+| `DELETE /codex/auth/login` | cancels the sign-in in progress (stops `codex login`), or clears a failed one |
+| `DELETE /codex/auth` | deletes the stored login |
+
+One sign-in runs at a time, for at most 16 minutes; it stops with Mosso.
+The device code is shown only on Mosso's loopback-only web UI. As Codex
+itself warns, only enter a code you started: a device code someone else
+gives you would sign *their* Codex in to your account.
 
 ## How it works
 
@@ -147,7 +175,8 @@ token could not be refreshed"). Then:
 - If Codex had already done something, the turn is never run again: it ends
   with Codex's error, as any failure does.
 - If no newer login exists, the chat says so; the next message uses the
-  newest stored login. If it keeps failing, run `mosso auth codex`.
+  newest stored login. If it keeps failing, sign in again (Settings, or
+  `mosso auth codex`).
 
 ## Security model and limitations
 
@@ -159,7 +188,8 @@ The same model as for Claude Code applies (see
   user, which is also the user Codex's commands run as. A prompt injection
   could read and exfiltrate it. Only point Codex at code you trust. If you
   suspect exposure, sign out of the affected sessions in your ChatGPT
-  account's security settings and run `mosso auth codex` again.
+  account's security settings and sign in again (Settings, or `mosso auth
+  codex`).
 - A refreshed login waits in the worker's state directory until Mosso has
   stored it, normally within seconds of the turn's end.
 - The refreshed login comes back to Mosso through the worker API, that is,
@@ -174,7 +204,7 @@ The same model as for Claude Code applies (see
   fails with Codex's message. Which models you can use depends on your
   plan. A ChatGPT login is meant for your own use: do not share a Mosso
   instance or the login with other people.
-- Mosso never uses an OpenAI API key; `mosso auth codex` refuses an
+- Mosso never uses an OpenAI API key; signing in refuses an
   `auth.json` that holds one instead of a ChatGPT sign-in.
 
 ## Tests
@@ -182,8 +212,11 @@ The same model as for Claude Code applies (see
 `go test ./...` covers: parsing `codex exec --json` output (every item type,
 failed turns, runs that end without a turn, whether Codex did anything), the
 command line, the login's parsing, comparison, hash and redaction, the
-recognition of login failures, and the install script refusing an archive
-whose checksum does not match (`internal/codex`); the worker running a fake
+recognition of login failures, the install script refusing an archive
+whose checksum does not match, and finding the URL and code in `codex login
+--device-auth` output, also when it arrives in pieces (`internal/codex`);
+`mosso auth codex` running `codex login` with a temporary `CODEX_HOME`
+(`cmd/mosso`); the worker running a fake
 `codex` binary: the login file's mode and removal, the API key kept away,
 redaction of the tokens Codex starts with and of the ones it refreshes,
 resuming the thread, a refreshed login kept until acknowledged (also after a
@@ -197,7 +230,12 @@ replaced by an older one, a login that cannot be stored kept in the sandbox
 and stored later, the recovery from a login another sandbox refreshed (sent
 again once, shown once, from the right session) and the explanation when
 there is none, a restart keeping the workspace's agent, and the errors
-without a login (`internal/server`).
+without a login; and signing in from Settings with a fake `codex login
+--device-auth`: the URL and code shown, one sign-in at a time, the login
+stored when the code is entered, signing in again, cancelling (nothing
+stored), Codex's error shown, no Codex CLI installed, disconnecting, and a
+login a sandbox refreshed after disconnecting not stored again
+(`internal/server`).
 
 **Checked against the real Codex 0.177.3 binary** (without a ChatGPT
 account): the install script downloads, verifies and installs it; every `-c`
@@ -206,5 +244,11 @@ key Mosso passes is accepted with `--strict-config`; `resume`, `--json`,
 refresh fails ends with `turn.failed` "Your access token could not be
 refreshed. Please log out and sign in again.", before any item.
 
-**Not verified:** a full run with a real ChatGPT account in a real Vercel
+The device code output Mosso parses was checked against the real Codex
+0.177.3 `codex login --device-auth` (stopped before signing in), and the
+Settings sign-in was driven in a headless browser over a fake sandbox and
+a fake `codex`.
+
+**Not verified:** a sign-in with a real ChatGPT account (from Settings or
+the terminal), and a full run with a real ChatGPT account in a real Vercel
 Sandbox.

@@ -19,7 +19,9 @@ frontend build step, Node.js dependency or separate frontend server.
    *GitHub* (or **Connect GitHub** on the welcome screen), open the
    preconfigured GitHub token link, choose the repositories, generate the
    token and paste it into the password field. **Replace** swaps in a new
-   token later. See [github.md](github.md#connect-github).
+   token later. See [github.md](github.md#connect-github). To use Codex,
+   click **Sign in** next to *Codex* (Settings → Codex) and enter the code
+   it shows at the OpenAI link; see [codex.md](codex.md#setup).
 3. Click **+ New** (or **+** on a section in the sidebar) and pick a
    section, whose repository, base branch, model, sandbox environment and
    agent instructions fill the dialog; see [sections.md](sections.md).
