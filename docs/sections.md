@@ -29,7 +29,8 @@ SQLite database next to the workspaces (see [history.md](history.md)).
   selected; the sidebar marks it *default*.
 - **Collapse and expand** a section by clicking its header. Each browser
   remembers which sections are collapsed (in `localStorage`); a collapsed
-  section opens to show the workspace you select.
+  section stays collapsed when you open one of its workspaces, and its
+  header is highlighted with a dot to show where the open workspace is.
 - **Create a workspace in a section**: hover the section's header and click
   **+**, or pick the section in the New workspace dialog. The dialog fills in
   the section's repository, base branch, model, image, setup script and
