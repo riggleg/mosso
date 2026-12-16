@@ -1098,8 +1098,10 @@ function renderSidebar() {
   // null section) with its workspaces.
   const group = (sec, list) => {
     const key = sec ? String(sec.id) : "unsectioned";
-    // A collapsed section still opens to show the selected workspace.
-    const open = !state.collapsed.has(key) || list.some((w) => w.name === state.selected);
+    // A collapsed section stays collapsed when its workspace is selected;
+    // its header is marked instead, to show where the open workspace is.
+    const open = !state.collapsed.has(key);
+    const active = list.some((w) => w.name === state.selected);
     const isDefault = sec && state.settings && state.settings.default_section_id === sec.id;
     const actions = h(
       "span",
@@ -1135,10 +1137,11 @@ function renderSidebar() {
       { class: "section-head", title: sec ? sectionTitle(sec) : "Workspaces in no section" },
       h("span", { class: "section-name", text: sec ? sec.name : "Unsectioned" }),
       h("span", { class: "section-count", text: String(list.length) }),
+      active ? h("span", { class: "section-active", title: "The open workspace is in this section", "aria-label": "Contains the open workspace" }) : null,
       isDefault ? h("span", { class: "section-default", text: "default" }) : null,
       actions,
     );
-    const details = h("details", { class: "section" + (sec ? "" : " unsectioned"), open }, summary, ...list.map(item));
+    const details = h("details", { class: "section" + (sec ? "" : " unsectioned") + (active ? " active" : ""), open }, summary, ...list.map(item));
     if (!list.length) details.append(h("div", { class: "list-empty section-empty", text: "No workspaces." }));
     details.addEventListener("toggle", () => {
       if (details.open) state.collapsed.delete(key);
